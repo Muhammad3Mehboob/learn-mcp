@@ -1,0 +1,7 @@
+{
+  "name": "learn-mcp-step-01",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-07"
+  // No nodejs_compat flag - on by default from 2026-08-04
+  // No Durable Objects, KV, or D1 bindings needed for this step
+}
