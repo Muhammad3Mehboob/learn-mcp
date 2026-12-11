@@ -1,0 +1,9 @@
+# Copy this file to .dev.vars (git-ignored, never committed) and fill in your own values.
+# Generate BETTER_AUTH_SECRET with: openssl rand -base64 32
+BETTER_AUTH_SECRET="replace-with-a-generated-secret"
+BETTER_AUTH_URL="https://learn-mcp-step-04.<your-subdomain>.workers.dev"
+
+# D1 database ID for auth (users, sessions, OAuth, organizations, members).
+# Create it with: wrangler d1 create learn-mcp-step-04-auth
+# Then paste the database ID here:
+# DB="replace-with-d1-database-id"

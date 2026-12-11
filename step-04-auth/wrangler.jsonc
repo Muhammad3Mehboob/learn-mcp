@@ -1,0 +1,24 @@
+{
+  "name": "learn-mcp-step-04",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-10",
+  "kv_namespaces": [
+    {
+      "binding": "NOTES",
+      "id": "e876563e9b97442b94a4a8582961b504"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "learn-mcp-step-04-auth",
+      "database_id": "87ec897a-bd18-4395-9522-af9a9ada8fae"
+    }
+  ],
+  "alias": {
+    "zod/v4": "zod"
+  },
+  // No nodejs_compat flag - on by default from 2026-08-04
+
+  "vars": { "BETTER_AUTH_URL": "https://learn-mcp-step-04.mehboobmuhammad125.workers.dev" }
+}
