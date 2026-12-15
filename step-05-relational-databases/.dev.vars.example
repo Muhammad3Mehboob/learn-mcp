@@ -1,0 +1,9 @@
+# Cloudflare Workers local development variables
+# Copy to .dev.vars and fill in real values. Never commit .dev.vars.
+
+# Neon Postgres business database (step 5)
+DATABASE_URL=postgresql://user:password@neon-host.neon.tech/dbname?sslmode=require
+
+# Better Auth
+BETTER_AUTH_URL=https://learn-mcp-step-05.mehboobmuhammad125.workers.dev
+BETTER_AUTH_SECRET=your-better-auth-secret-here
