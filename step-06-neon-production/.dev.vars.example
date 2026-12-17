@@ -1,0 +1,11 @@
+# Cloudflare Workers local development variables
+# Copy to .dev.vars and fill in real values. Never commit .dev.vars.
+
+# Neon Postgres business database (step 6)
+DATABASE_URL=postgresql://user:password@neon-host.neon.tech/dbname?sslmode=require
+
+# Better Auth
+# Use http://localhost:5173 for local `cf dev` so MCP Inspector's OAuth flow
+# stays on localhost. The deployed URL is already set in cloudflare.config.ts.
+BETTER_AUTH_URL=http://localhost:5173
+BETTER_AUTH_SECRET=your-better-auth-secret-here
