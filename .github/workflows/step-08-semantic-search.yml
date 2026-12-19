@@ -1,0 +1,58 @@
+name: Step 08 semantic search
+
+# Runs the Step 08 test suite and the retrieval eval with the deterministic
+# test embedder against the throwaway step-08-test Neon branch.
+#
+# Add these repository secrets in GitHub (Settings -> Secrets and variables ->
+# Actions) before relying on this workflow:
+#   TEST_DATABASE_URL             owner connection URL for the step-08-test branch
+#   TEST_CONNECTOR_DATABASE_URL   learn_mcp_connector URL for the same branch
+# Never commit the URLs themselves. The real bge-m3 eval runs locally with
+# `npm run eval:retrieval` and its token stays in the git-ignored .env file.
+
+on:
+  push:
+    paths:
+      - "step-08-semantic-search-pgvector/**"
+      - ".github/workflows/step-08-semantic-search.yml"
+  pull_request:
+    paths:
+      - "step-08-semantic-search-pgvector/**"
+      - ".github/workflows/step-08-semantic-search.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: step-08-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-eval:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: step-08-semantic-search-pgvector
+    env:
+      TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+      TEST_CONNECTOR_DATABASE_URL: ${{ secrets.TEST_CONNECTOR_DATABASE_URL }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: step-08-semantic-search-pgvector/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Run retrieval eval (test embedder)
+        run: npm run eval:retrieval:ci
