@@ -1,0 +1,87 @@
+{
+  "description": "Product search question set for step 11's find_products tool: the three product-code (SKU) questions, semantic questions phrased in the user's own words, and off-topic questions that must abstain, split across the two companies. minimums.real is the baseline for the real bge-m3 model and minimums.test is the baseline for the deterministic test embedder used by CI (`npm run eval:retrieval:ci` against the test branch).",
+  "minimums": {
+    "real": {
+      "foundInTop3Percent": 100,
+      "abstentionPercent": 100
+    },
+    "test": {
+      "foundInTop3Percent": 90,
+      "abstentionPercent": 100
+    }
+  },
+  "questions": [
+    {
+      "id": "product-shared-1",
+      "company": "shared",
+      "question": "Do you have SKU-HUB-07?",
+      "expected": { "productId": "prod-7" }
+    },
+    {
+      "id": "product-shared-2",
+      "company": "shared",
+      "question": "a camera for video meetings",
+      "expected": { "productId": "prod-5" }
+    },
+    {
+      "id": "product-shared-3",
+      "company": "shared",
+      "question": "a device that adds more ports to my laptop",
+      "expected": { "productId": "prod-7" }
+    },
+    {
+      "id": "product-shared-4",
+      "company": "shared",
+      "question": "a headset for focused listening in a busy office",
+      "expected": { "productId": "prod-8" }
+    },
+    {
+      "id": "product-shared-5",
+      "company": "shared",
+      "question": "a comfortable chair for long work sessions",
+      "expected": { "productId": "prod-10" }
+    },
+    {
+      "id": "product-shared-6",
+      "company": "shared",
+      "question": "running shoes",
+      "expected": "abstain"
+    },
+    {
+      "id": "product-enterprise-1",
+      "company": "enterprise",
+      "question": "SKU-STAND-06",
+      "expected": { "productId": "prod-6" }
+    },
+    {
+      "id": "product-enterprise-2",
+      "company": "enterprise",
+      "question": "What is SKU-CHAIR-10?",
+      "expected": { "productId": "prod-10" }
+    },
+    {
+      "id": "product-enterprise-3",
+      "company": "enterprise",
+      "question": "a camera for video meetings",
+      "expected": { "productId": "prod-5" }
+    },
+    {
+      "id": "product-enterprise-4",
+      "company": "enterprise",
+      "question": "headphones that block out noise",
+      "expected": { "productId": "prod-8" }
+    },
+    {
+      "id": "product-enterprise-5",
+      "company": "enterprise",
+      "question": "somewhere comfortable to sit while working",
+      "expected": { "productId": "prod-10" }
+    },
+    {
+      "id": "product-enterprise-6",
+      "company": "enterprise",
+      "question": "baby diapers",
+      "expected": "abstain"
+    }
+  ]
+}

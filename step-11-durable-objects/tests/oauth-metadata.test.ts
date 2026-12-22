@@ -1,0 +1,73 @@
+import { describe, it, expect } from "vitest";
+import worker from "../src/index";
+
+// RFC 9728 protected resource metadata for /mcp. The Inspector and other MCP
+// clients read this document to find the authorization server. Better Auth's
+// issuer is baseURL + "/api/auth" (the `iss` on its OAuth responses), so the
+// array must point there; pointing at the origin makes clients discover the
+// root metadata with a different issuer and fail RFC 9207 validation.
+
+const ORIGIN = "https://learn-mcp-step-11.example.workers.dev";
+
+interface ProtectedResourceMetadata {
+  resource: string;
+  authorization_servers: string[];
+  authorization_server?: string;
+  bearer_methods_supported?: string[];
+  scopes_supported?: string[];
+}
+
+async function readMetadata(
+  requestUrl: string,
+  betterAuthUrl: string
+): Promise<ProtectedResourceMetadata> {
+  const res = await worker.fetch(
+    new Request(requestUrl),
+    { BETTER_AUTH_URL: betterAuthUrl } as Env,
+    {} as ExecutionContext
+  );
+  expect(res.status).toBe(200);
+  expect(res.headers.get("Content-Type")).toContain("application/json");
+  return (await res.json()) as ProtectedResourceMetadata;
+}
+
+describe("OAuth protected resource metadata (/.well-known/oauth-protected-resource/mcp)", () => {
+  it("returns authorization_servers as an array containing the /api/auth issuer", async () => {
+    const body = await readMetadata(
+      `${ORIGIN}/.well-known/oauth-protected-resource/mcp`,
+      ORIGIN
+    );
+    expect(Array.isArray(body.authorization_servers)).toBe(true);
+    expect(body.authorization_servers).toEqual([`${ORIGIN}/api/auth`]);
+    expect(body.resource).toBe(`${ORIGIN}/mcp`);
+  });
+
+  it("keeps the legacy authorization_server field pointing at the same issuer", async () => {
+    const body = await readMetadata(
+      `${ORIGIN}/.well-known/oauth-protected-resource/mcp`,
+      ORIGIN
+    );
+    expect(body.authorization_server).toBe(`${ORIGIN}/api/auth`);
+  });
+
+  it("advertises the header bearer method and the mcp.read scope", async () => {
+    const body = await readMetadata(
+      `${ORIGIN}/.well-known/oauth-protected-resource/mcp`,
+      ORIGIN
+    );
+    expect(body.bearer_methods_supported).toContain("header");
+    expect(body.scopes_supported).toContain("mcp.read");
+  });
+
+  it("uses the request origin on local dev, like the rest of the OAuth metadata", async () => {
+    const body = await readMetadata(
+      "http://localhost:5173/.well-known/oauth-protected-resource/mcp",
+      ORIGIN
+    );
+    expect(body.authorization_servers).toEqual([
+      "http://localhost:5173/api/auth",
+    ]);
+    expect(body.authorization_server).toBe("http://localhost:5173/api/auth");
+    expect(body.resource).toBe("http://localhost:5173/mcp");
+  });
+});
