@@ -1,0 +1,4641 @@
+import {
+  createMcpHandler as createAgentMcpHandler,
+} from "agents/mcp/server";
+import { McpServer } from "@modelcontextprotocol/server";
+import { SkillsExtension } from "@modelcontextprotocol/server/ext/skills";
+import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { z } from "zod";
+import { registerWidgetResources, WIDGET_URIS } from "./widgets";
+import { createAuth, type JWTPayload } from "./auth";
+import { requireMcpAuth } from "@better-auth/mcp";
+import type { Pool } from "pg";
+import {
+  createTenantDb,
+  createTenantDbFromClient,
+  resolveTenantContext,
+  tenantObjectName,
+  type TenantContext,
+  type TenantDb,
+  type TenantResolution,
+} from "./tenant";
+import { createTenantDbClient } from "./tenant-router";
+import { closeClientWithResponse } from "./db";
+import { toolFailure, toolRejection, type ToolErrorResult } from "./safety";
+import type { EmbeddingEnvironment } from "./embeddings";
+import {
+  addPolicyDocument,
+  findProducts,
+  searchSalesPolicy,
+} from "./retrieval";
+import {
+  CompanySettingsSchema,
+  UpdateCompanySettingsInput,
+  getCompanySettings,
+  updateCompanySettings,
+  type SettingsKv,
+} from "./settings";
+import { createSkillsSource } from "./skills";
+import {
+  CompanyPlaybookSchema,
+  UpdateCompanyPlaybookInput,
+  getCompanyPlaybook,
+  updateCompanyPlaybook,
+} from "./playbook";
+import {
+  InviteMemberInput,
+  RemoveMemberInput,
+  acceptInvitationForUser,
+  inviteMember,
+  listCompaniesForUser,
+  previewInvitationForUser,
+  removeMember,
+  renderInvitationAcceptedPage,
+  renderInvitationConfirmPage,
+  renderInvitationMessagePage,
+  resolveOrgAdapter,
+  type InvitationUser,
+  type OrgAdapter,
+} from "./organization";
+import {
+  LinkSsoProviderInput,
+  findAdminOrganization,
+  linkSsoProvider,
+  renderLinkSsoForm,
+  renderLinkSsoMessagePage,
+  renderLinkSsoSuccessPage,
+} from "./sso";
+import {
+  BusinessQuestionSchema,
+  AnswerBusinessQuestionInput,
+  DescribeSchemaInput,
+  CompareDesignsInput,
+  QUESTION_SQL,
+  ListOrdersInput,
+  ListOrdersOutput,
+  fitOrdersPayload,
+  fitSalesSummaryPayload,
+  GetSalesSummaryInput,
+  GetSalesSummaryOutput,
+  listOrders,
+  getSalesSummary,
+  CreateOrderInput,
+  CreateOrderOutput,
+  createOrder,
+  DraftOrderExistsError,
+  findOrderByDraftId,
+  type BusinessQuestion,
+  type CreateOrderResult,
+  type OrderByDraft,
+} from "./sales";
+import {
+  WRITE_RATE_LIMIT,
+  WRITE_RATE_WINDOW_MS,
+  type DraftRecord,
+  type UserStateApi,
+} from "./user-state";
+import {
+  BulkImportOrdersInput,
+  BulkImportOrdersOutput,
+  GetImportStatusInput,
+  GetImportStatusOutput,
+  bulkImportOrders,
+  getImportStatus,
+  handleImportQueueBatch,
+  type ImportQueueProducer,
+} from "./imports";
+
+// The Durable Object class must be a top-level export so Cloudflare creates it
+// from the `exports.UserState` entry in cloudflare.config.ts.
+export { UserState } from "./user-state";
+
+// ============================================================================
+// Types
+// ============================================================================
+
+// Tenant resolution lives in src/tenant.ts. These aliases keep existing imports
+// stable while the server uses the complete TenantContext shape.
+export type MCPAuthContext = TenantContext;
+export type AuthResult = TenantResolution;
+export { resolveTenantContext };
+export { resolveTenantContext as resolveAuthContext };
+
+// ============================================================================
+// MCP Server Factory (called per request)
+// ============================================================================
+
+type TenantDbSource = TenantDb | Pool;
+
+function isTenantDb(source: TenantDbSource): source is TenantDb {
+  return (
+    typeof (source as TenantDb).forTenant === "function"
+  );
+}
+
+// Request-scoped collaborators that come from the Worker environment rather
+// than the tenant context. They are optional so unit tests and older callers
+// can build a server with the three core arguments; a tool that needs a
+// missing collaborator returns a clear, safe failure instead of guessing.
+export interface McpDeps {
+  settingsKv?: SettingsKv;
+  orgAdapter?: () => Promise<OrgAdapter>;
+  baseURL?: string;
+  // Workers AI binding plus the optional EMBEDDER switch (EMBEDDER=test uses
+  // the deterministic test embedder in tests and CI).
+  embedding?: EmbeddingEnvironment;
+  // The signed-in user's UserState Durable Object, named from the verified
+  // tenant context by the /mcp route. Tools never receive its name or any
+  // company/user ID from tool input.
+  userState?: UserStateApi;
+  // Producer binding for the order-import queue. The /mcp route passes
+  // workerEnv.ORDER_IMPORTS; tests pass a fake queue.
+  orderImportsQueue?: ImportQueueProducer;
+}
+
+// Arguments for open_order_form. They come from the model, so treat them as
+// untrusted: validate here and only prefill the form with values that pass.
+// Nothing is read from or written to the database by this tool.
+const OpenOrderFormInput = z
+  .object({
+    customer_id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe("Optional existing customer's ID to prefill; the user can change it."),
+    product_id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe(
+        "Optional product ID to prefill as the first order line; the user picks its quantity and can add more lines."
+      ),
+  })
+  .strict();
+
+const OpenOrderFormOutput = z.object({
+  prefill: z.object({
+    customer_id: z.string().optional(),
+    product_id: z.string().optional(),
+  }),
+  cacheScope: z.literal("private"),
+});
+
+// Built once per request with the resolved TenantContext. Every tool,
+// resource and prompt handler registered here receives that context from this
+// closure; handlers never read a company or user ID from tool input, and they
+// never branch on the company's tier: the tenant router already chose the
+// database client behind TenantDb.
+function createMcpServer(
+  tenant: TenantContext,
+  dbSource: TenantDbSource,
+  db: D1Database,
+  deps: McpDeps = {}
+): McpServer {
+  const server = new McpServer(
+    { name: "learn-mcp-step-12", version: "0.1.0" },
+    {
+      instructions:
+        "Sales data and company tools for Stockroom's sales assistant, scoped to your company. " +
+        "Use describe_schema to learn the table layout, then answer_business_question " +
+        "with a named question to get pre-written answers. For policy questions use " +
+        "search_sales_policy, which cites the policy document and line or abstains when " +
+        "the policies don't cover the question; use find_products to search the catalog by " +
+        "meaning from product descriptions or by words for SKUs and product codes. " +
+        "Company settings are read with " +
+        "get_company_settings; an admin can change them with update_company_settings, " +
+        "replace a policy document with add_policy_document, and can " +
+        "invite or remove members. The company playbook (monthly sales target, " +
+        "product terms and sign-off steps) is read with get_company_playbook; " +
+        "an admin updates it with update_company_playbook. Client support for " +
+        "the company-playbook skill varies, so use get_company_playbook when the " +
+        "skill isn't available. When a client supports MCP Apps, list_orders shows " +
+        "an interactive orders table, get_sales_summary shows a sales chart, and " +
+        "open_order_form shows an order-entry form: the user fills in and submits " +
+        "that form themselves, so never try to create an order in chat. " +
+        "You can also build an order over several calls with add_to_draft, review it " +
+        "with view_draft, change it with clear_draft, and submit it with submit_draft; " +
+        "view_draft is read-only, and write tools share a limit of 20 calls per user " +
+        "per minute. " +
+        "An admin can start a bulk order import from CSV text with bulk_import_orders " +
+        "and check its progress, including failed rows and reasons, with get_import_status. " +
+        "All data is scoped to your company (org_id from your sign-in " +
+        "token), and no tool can change which company this connection speaks for: to work in " +
+        "another company, the user reconnects and chooses it. " +
+        "You belong to company '" + tenant.orgId + "' as a '" + tenant.role + "'.",
+    }
+  );
+
+  // Every Neon-backed tool runs inside forTenant so the transaction carries
+  // the verified company and row-level security applies on every query.
+  // The router selected the shared or dedicated database client before this
+  // handler was built; the tools cannot tell which one it is.
+  const tenantDb = isTenantDb(dbSource) ? dbSource : createTenantDb(dbSource);
+
+  const orgId = tenant.orgId;
+  const embeddingEnv: EmbeddingEnvironment = deps.embedding ?? {};
+
+  // ------------------------------------------------------------------
+  // Write-tool rate limit and per-user state helpers
+  // ------------------------------------------------------------------
+  // Every write tool calls this first, before validating input or checking
+  // roles, so one shared exact budget covers all write tools for this user.
+  // The count lives in the user's UserState Durable Object, named from the
+  // verified tenant context, never from a tool argument.
+  async function enforceWriteRateLimit(tool: string): Promise<ToolErrorResult | null> {
+    if (!deps.userState) {
+      return toolFailure(
+        orgId,
+        tool,
+        new Error("UserState binding is not configured"),
+        "Write tools are not available right now. Please try again later."
+      );
+    }
+    try {
+      const result = await deps.userState.checkWriteRateLimit();
+      if (result.allowed) return null;
+      return toolRejection(
+        orgId,
+        tool,
+        `Write limit reached: at most ${WRITE_RATE_LIMIT} write-tool calls per user every ` +
+          `${Math.round(WRITE_RATE_WINDOW_MS / 1000)} seconds. ` +
+          `Try again in ${result.retry_after_seconds} second` +
+          `${result.retry_after_seconds === 1 ? "" : "s"}; retrying sooner will not work.`
+      );
+    } catch (err) {
+      return toolFailure(
+        orgId,
+        tool,
+        err,
+        "Could not check the write limit right now. Please try again."
+      );
+    }
+  }
+
+  function missingUserState(tool: string): ToolErrorResult {
+    return toolFailure(
+      orgId,
+      tool,
+      new Error("UserState binding is not configured"),
+      "Per-user state is not available right now. Please try again later."
+    );
+  }
+
+  const DraftItemSchema = z
+    .object({
+      product_id: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .describe("Product ID to add to the draft order."),
+      quantity: z
+        .number()
+        .int()
+        .min(1)
+        .max(1000)
+        .describe("Quantity from 1 to 1000; adding the same product again merges quantities."),
+    })
+    .strict();
+
+  const AddToDraftInput = z
+    .object({
+      customer_id: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe("Existing customer's ID for the draft. Omit to keep the current customer."),
+      items: z
+        .array(DraftItemSchema)
+        .min(1)
+        .max(50)
+        .optional()
+        .describe(
+          "Product lines to add or merge into the draft. Omit to change only the customer."
+        ),
+    })
+    .strict()
+    .refine(
+      (value) =>
+        value.customer_id !== undefined || (value.items?.length ?? 0) > 0,
+      { message: "Provide customer_id, items, or both.", path: ["customer_id"] }
+    );
+
+  const DraftViewSchema = z.object({
+    draft_id: z.string(),
+    customer_id: z.string().nullable(),
+    items: z.array(
+      z.object({
+        product_id: z.string(),
+        quantity: z.number().int(),
+      })
+    ),
+    status: z.enum(["draft", "submitting"]),
+    created_at: z.string(),
+    updated_at: z.string(),
+    claimed_at: z.string().optional(),
+  });
+
+  const AddToDraftOutput = z.object({
+    draft: DraftViewSchema,
+    cacheScope: z.literal("private"),
+  });
+
+  const ViewDraftOutput = z.object({
+    draft: DraftViewSchema.nullable(),
+    cacheScope: z.literal("private"),
+  });
+
+  const ClearDraftOutput = z.object({
+    cleared: z.boolean(),
+    cacheScope: z.literal("private"),
+  });
+
+  const EmptyDraftInput = z.object({}).strict();
+
+  const SubmitDraftOutput = CreateOrderOutput.extend({
+    draft_id: z.string(),
+    cacheScope: z.literal("private"),
+  });
+
+  function toDraftView(draft: DraftRecord) {
+    return {
+      draft_id: draft.id,
+      customer_id: draft.customer_id,
+      items: draft.items.map((item) => ({
+        product_id: item.product_id,
+        quantity: item.quantity,
+      })),
+      status: draft.status,
+      created_at: new Date(draft.created_at).toISOString(),
+      updated_at: new Date(draft.updated_at).toISOString(),
+      ...(draft.claimed_at !== undefined
+        ? { claimed_at: new Date(draft.claimed_at).toISOString() }
+        : {}),
+    };
+  }
+
+  function describeDraft(draft: DraftRecord): string {
+    const lines =
+      draft.items.length === 0
+        ? "no product lines yet"
+        : draft.items
+            .map((item) => `${item.quantity} x ${item.product_id}`)
+            .join("; ");
+    return (
+      `Draft ${draft.id} (${draft.status}): customer ` +
+      `${draft.customer_id ?? "(not set)"}; items: ${lines}.`
+    );
+  }
+
+  function submitDraftResponse(
+    order: OrderByDraft | CreateOrderResult,
+    draftId: string,
+    existingOrder: boolean
+  ) {
+    const lines = order.items
+      .map(
+        (item) =>
+          `${item.quantity} x ${item.product_name} (${item.product_id}) @ ${item.unit_price_cents} cents = ${item.line_total_cents} cents`
+      )
+      .join("; ");
+    const text = existingOrder
+      ? `Order ${order.order_id} was already created for draft ${draftId}; ` +
+        `returning it instead of creating a second order.\n` +
+        `Customer: ${order.customer_name} (${order.customer_id}); status ` +
+        `${order.status}; order date ${order.order_date}.\n` +
+        `Lines: ${lines}\nTotal: ${order.total_cents} cents.`
+      : `Submitted draft ${draftId} and created order ${order.order_id} for ` +
+        `${order.customer_name} (${order.customer_id}) on ${order.order_date}, ` +
+        `status ${order.status}.\nLines: ${lines}\nTotal: ${order.total_cents} cents.`;
+    return {
+      content: [{ type: "text" as const, text }],
+      structuredContent: {
+        order_id: order.order_id,
+        order_date: order.order_date,
+        status: order.status as "pending",
+        customer_id: order.customer_id,
+        customer_name: order.customer_name,
+        items: order.items.map((item) => ({
+          product_id: item.product_id,
+          product_name: item.product_name,
+          quantity: item.quantity,
+          unit_price_cents: item.unit_price_cents,
+          line_total_cents: item.line_total_cents,
+        })),
+        total_cents: order.total_cents,
+        draft_id: draftId,
+        cacheScope: "private" as const,
+      },
+    };
+  }
+
+  async function findDraftOrder(draftId: string): Promise<OrderByDraft | null> {
+    return tenantDb.forTenant(tenant, (tx) =>
+      findOrderByDraftId(tx, orgId, draftId)
+    );
+  }
+
+  // Serve the built React widgets as ui:// resources (text/html;profile=mcp-app).
+  registerWidgetResources(server);
+
+  // Serve skills through the SDK's SkillsExtension: the shared
+  // monthly-sales-review skill plus the per-company company-playbook
+  // skill. The source is built from this request's tenant, so each
+  // company only ever sees its own company-playbook.
+  const skillsExtension = new SkillsExtension({
+    source: createSkillsSource(tenant, tenantDb, deps.settingsKv),
+    cacheHint: { ttlMs: 0, cacheScope: "private" },
+  });
+  skillsExtension.attach(server);
+
+  // ------------------------------------------------------------------
+  // Tool: describe_schema
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "describe_schema",
+    {
+      description:
+        "Returns the layout of the business tables (customers, categories, products, " +
+        "orders, order_items) plus the teaching table staging.flat_sales: column names, " +
+        "types, primary/foreign keys, and constraints (NOT NULL, CHECK, UNIQUE). Never " +
+        "returns schema_migrations.",
+      inputSchema: DescribeSchemaInput,
+      outputSchema: z.object({
+        tables: z.array(
+          z.object({
+            table: z.string(),
+            columns: z.array(
+              z.object({
+                name: z.string(),
+                type: z.string(),
+                nullable: z.boolean(),
+              })
+            ),
+            keys: z.array(z.string()),
+          })
+        ),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async () => {
+      try {
+        const data = await tenantDb.forTenant(tenant, async (tx) => {
+          // Tables (exclude the migrations tracking table).
+          const tablesRes = await tx.query(
+            `select table_name
+             from information_schema.tables
+             where table_schema = 'public'
+               and table_name <> 'schema_migrations'
+             order by table_name`
+          );
+
+          const tableNames = tablesRes.rows.map((r) => r.table_name as string);
+
+          if (tableNames.length === 0) return null;
+
+          // Fetch all columns for all tables in a single query.
+          const colsRes = await tx.query(
+            `select table_name, column_name, data_type, is_nullable
+             from information_schema.columns
+             where table_schema = 'public'
+               and table_name = any($1::text[])
+             order by table_name, ordinal_position`,
+            [tableNames]
+          );
+
+          // Fetch all constraints for all tables in a single query.
+          const keysRes = await tx.query(
+            `select kcu.table_name, kcu.column_name
+             from information_schema.table_constraints tc
+             join information_schema.key_column_usage kcu
+               on tc.constraint_name = kcu.constraint_name
+              and tc.table_schema = kcu.table_schema
+             where tc.table_schema = 'public'
+               and tc.table_name = any($1::text[])
+               and tc.constraint_type in ('PRIMARY KEY', 'FOREIGN KEY')
+             order by kcu.table_name, kcu.ordinal_position`,
+            [tableNames]
+          );
+
+          // Group columns and constraints by table name.
+          const columnsByTable = new Map<
+            string,
+            { name: string; type: string; nullable: boolean }[]
+          >();
+          const keysByTable = new Map<string, string[]>();
+          for (const row of colsRes.rows) {
+            const tname = row.table_name as string;
+            const list = columnsByTable.get(tname) ?? [];
+            list.push({
+              name: row.column_name as string,
+              type: row.data_type as string,
+              nullable: row.is_nullable === "YES",
+            });
+            columnsByTable.set(tname, list);
+          }
+          for (const row of keysRes.rows) {
+            const tname = row.table_name as string;
+            const list = keysByTable.get(tname) ?? [];
+            list.push(row.column_name as string);
+            keysByTable.set(tname, list);
+          }
+
+          const tables = tableNames.map((tableName) => ({
+            table: tableName,
+            columns: columnsByTable.get(tableName) ?? [],
+            keys: keysByTable.get(tableName) ?? [],
+          }));
+
+          return {
+            tables,
+            text:
+              `Business schema (company-scoped, org_id on every table):\n\n` +
+              tables
+                .map(
+                  (t) =>
+                    `â€¢ ${t.table}\n` +
+                    `  columns: ${t.columns.map((c) => `${c.name}${c.nullable ? "?" : ""}: ${c.type}`).join(", ")}\n` +
+                    `  keys: ${t.keys.join(", ") || "none"}`
+                )
+                .join("\n"),
+          };
+        });
+
+        if (!data) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "No tables found in the public schema.",
+              },
+            ],
+            structuredContent: { tables: [], cacheScope: "private" },
+          };
+        }
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: data.text,
+            },
+          ],
+          structuredContent: { tables: data.tables, cacheScope: "private" },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "describe_schema",
+          err,
+          "Could not describe the schema. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: search_sales_policy (read-only, pgvector under forced RLS)
+  // ------------------------------------------------------------------
+  const SearchSalesPolicyInput = z
+    .object({
+      question: z
+        .string()
+        .min(1)
+        .max(1000)
+        .describe(
+          "The user's policy question in their own words, for example 'Can I give a customer 15% off?' or 'How long do returns take?'"
+        ),
+    })
+    .strict();
+
+  server.registerTool(
+    "search_sales_policy",
+    {
+      description:
+        "Search your company's sales policies (discounts, returns, credit terms) " +
+        "by meaning. Ask the question in the user's own words. Returns up to three " +
+        "matching policy rules, each citing its document, title, line number and " +
+        "similarity, or abstained: true when nothing is close enough. When a passage " +
+        "is returned, cite its document and line in your answer. When abstained is " +
+        "true, say plainly that the company's policies don't cover this; do not guess " +
+        "or answer from general knowledge. Read-only and scoped to your company.",
+      inputSchema: SearchSalesPolicyInput,
+      outputSchema: z.object({
+        question: z.string(),
+        passages: z.array(
+          z.object({
+            document_id: z.string(),
+            title: z.string(),
+            line: z.number().int(),
+            content: z.string(),
+            similarity: z.number(),
+          })
+        ),
+        abstained: z.boolean(),
+        threshold: z.number(),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ question }) => {
+      try {
+        const result = await searchSalesPolicy(
+          embeddingEnv,
+          tenantDb,
+          tenant,
+          question
+        );
+        if (result.abstained) {
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  "No policy passage is close enough to answer this question. " +
+                  "Tell the user the company's policies don't cover it; do not answer " +
+                  "from general knowledge or guess.",
+              },
+            ],
+            structuredContent: {
+              question: question.trim(),
+              passages: [],
+              abstained: true,
+              threshold: result.threshold,
+              cacheScope: "private" as const,
+            },
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "Matching policy passages (cite document and line in your answer):\n" +
+                result.passages
+                  .map(
+                    (p, i) =>
+                      `${i + 1}. ${p.document_id} (${p.title}) line ${p.line} ` +
+                      `[similarity ${p.similarity.toFixed(3)}]: ${p.content}`
+                  )
+                  .join("\n"),
+            },
+          ],
+          structuredContent: {
+            question: question.trim(),
+            passages: result.passages,
+            abstained: false,
+            threshold: result.threshold,
+            cacheScope: "private" as const,
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "search_sales_policy",
+          err,
+          "Could not search the company's policies right now. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: find_products (read-only, product description embeddings under RLS)
+  // ------------------------------------------------------------------
+  const FindProductsInput = z
+    .object({
+      query: z
+        .string()
+        .min(1)
+        .max(1000)
+        .describe(
+          "What the user is looking for in their own words, for example 'something for video calls' or 'a comfortable chair'"
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(10)
+        .optional()
+        .describe("Maximum number of products to return (1 to 10, default 5)"),
+    })
+    .strict();
+
+  server.registerTool(
+    "find_products",
+    {
+      description:
+        "Find products in your company's catalog by meaning from their descriptions, " +
+        "for example 'something for keeping vaccines cold' or 'a webcam for video calls', " +
+        "and by words for product codes, SKUs and names such as 'SKU-HUB-07'. " +
+        "Returns matching products with product_id, name, sku, category, price_cents, " +
+        "description, similarity and match ('words', 'meaning' or 'both'), or " +
+        "abstained: true when nothing is close enough. Cite the products you use in " +
+        "your answer; when abstained is true, say the catalog has nothing close " +
+        "instead of inventing a product. Read-only and scoped to your company.",
+      inputSchema: FindProductsInput,
+      outputSchema: z.object({
+        query: z.string(),
+        products: z.array(
+          z.object({
+            product_id: z.string(),
+            name: z.string(),
+            sku: z.string(),
+            category: z.string(),
+            price_cents: z.number().int(),
+            description: z.string(),
+            similarity: z.number(),
+            match: z.enum(["words", "meaning", "both"]),
+          })
+        ),
+        abstained: z.boolean(),
+        threshold: z.number(),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ query, limit }) => {
+      try {
+        const result = await findProducts(
+          embeddingEnv,
+          tenantDb,
+          tenant,
+          query,
+          limit ?? 5
+        );
+        if (result.abstained) {
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  "No product description is close enough to this search. " +
+                  "Tell the user their catalog has nothing close; do not invent a product.",
+              },
+            ],
+            structuredContent: {
+              query: query.trim(),
+              products: [],
+              abstained: true,
+              threshold: result.threshold,
+              cacheScope: "private" as const,
+            },
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "Matching products (cite the product name or product_id in your answer):\n" +
+                result.products
+                  .map(
+                    (p, i) =>
+                      `${i + 1}. ${p.name} (${p.product_id}, ${p.sku}, category ${p.category}, ` +
+                      `${p.price_cents} cents) [match ${p.match}, similarity ${p.similarity.toFixed(3)}]: ${p.description}`
+                  )
+                  .join("\n"),
+            },
+          ],
+          structuredContent: {
+            query: query.trim(),
+            products: result.products,
+            abstained: false,
+            threshold: result.threshold,
+            cacheScope: "private" as const,
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "find_products",
+          err,
+          "Could not search the product catalog right now. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: add_policy_document (admin only, replaces one document)
+  // ------------------------------------------------------------------
+  const AddPolicyDocumentInput = z
+    .object({
+      document_id: z
+        .string()
+        .min(1)
+        .max(64)
+        .describe(
+          "Stable ID for the policy document, lowercase letters, numbers, hyphens or underscores, for example 'returns' or 'warranty_policy'"
+        ),
+      title: z
+        .string()
+        .min(1)
+        .max(120)
+        .optional()
+        .describe(
+          "Document title. Optional if the text starts with a markdown heading such as '# Returns Policy'"
+        ),
+      text: z
+        .string()
+        .min(1)
+        .max(50_000)
+        .describe(
+          "The policy document text. Start with a markdown heading and put one numbered rule per line; each rule becomes one searchable, citable passage"
+        ),
+    })
+    .strict();
+
+  server.registerTool(
+    "add_policy_document",
+    {
+      description:
+        "Add or replace one of your company's policy documents (admin only; members " +
+        "receive a 403-style error). Splits the document into one passage per numbered " +
+        "rule, embeds each rule with the same model used for search, and replaces the " +
+        "previous version of that document_id in one transaction so search never mixes " +
+        "old and new rules. Keep each rule on its own numbered line and the document " +
+        "under 20,000 characters and 200 rules. If the new document fails to embed or " +
+        "save, the previous version stays in place.",
+      inputSchema: AddPolicyDocumentInput,
+      outputSchema: z.object({
+        document_id: z.string(),
+        title: z.string(),
+        passages: z.number().int(),
+        replaced: z.literal(true),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("add_policy_document");
+      if (limited) return limited;
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "add_policy_document",
+          "Forbidden: add_policy_document requires the admin role."
+        );
+      }
+
+      const parsed = AddPolicyDocumentInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "add_policy_document",
+          `Invalid policy document input: ${details}.`
+        );
+      }
+
+      try {
+        const result = await addPolicyDocument(
+          embeddingEnv,
+          tenantDb,
+          tenant,
+          {
+            documentId: parsed.data.document_id,
+            title: parsed.data.title,
+            text: parsed.data.text,
+          }
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Saved policy document '${result.document_id}' (${result.title}) ` +
+                `with ${result.passages} rule passage${result.passages === 1 ? "" : "s"}. ` +
+                "The previous version was replaced; search will now cite these rules.",
+            },
+          ],
+          structuredContent: {
+            ...result,
+            replaced: true as const,
+            cacheScope: "private" as const,
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "add_policy_document",
+          err,
+          "Could not save the policy document. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: answer_business_question
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "answer_business_question",
+    {
+      description:
+        "Answers one named business question from the normalized sales data. " +
+        "Pick the named question that matches what the user asked. " +
+        "Use order_detail for a specific order and supply its order_id. " +
+        "All answers are read-only and scoped to your company.",
+      inputSchema: AnswerBusinessQuestionInput,
+      outputSchema: z.object({
+        question: z.string(),
+        rows: z.array(z.record(z.string(), z.unknown())),
+        columns: z.array(z.string()),
+        rowCount: z.number().int(),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async ({ question, limit, offset, order_id }) => {
+      const def = QUESTION_SQL[question];
+      if (!def) {
+        return toolRejection(
+          orgId,
+          "answer_business_question",
+          `Unknown question: '${question}'.`
+        );
+      }
+
+      // order_detail needs an order_id; the other nine questions ignore it.
+      if (def.usesOrderId && !order_id) {
+        return toolRejection(
+          orgId,
+          "answer_business_question",
+          "Question 'order_detail' requires an order_id parameter."
+        );
+      }
+
+      try {
+        // Build parameter list: $1 = org_id, then $2 = order_id when the
+        // question uses it, then limit, offset. The stored SQL in sales.ts
+        // leaves a gap at $3 for non-order questions ($3/$4) and at $3 for
+        // order_detail ($4/$5), so remap to a contiguous parameter list.
+        const params: unknown[] = [orgId];
+        let sql = def.sql;
+        let paramIndex = 2;
+        if (def.usesOrderId) {
+          params.push(order_id);
+          paramIndex++;
+          // order_detail's SQL uses $1, $2, $4, $5.
+          sql = sql.replace(/\$4/g, `$${paramIndex++}`);
+          params.push(limit ?? 20);
+          sql = sql.replace(/\$5/g, `$${paramIndex++}`);
+          params.push(offset ?? 0);
+        } else {
+          // The other questions use $1, $3, $4.
+          sql = sql.replace(/\$3/g, `$${paramIndex++}`);
+          params.push(limit ?? 20);
+          sql = sql.replace(/\$4/g, `$${paramIndex++}`);
+          params.push(offset ?? 0);
+        }
+
+        const res = await tenantDb.forTenant(tenant, (tx) =>
+          tx.query(sql, params)
+        );
+
+        // Column names from the query result.
+        const columns: string[] = [];
+        for (const field of res.fields) {
+          columns.push(field.name);
+        }
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Question: ${question}\n` +
+                `Rows returned: ${res.rowCount}\n\n` +
+                res.rows
+                  .map(
+                    (row: Record<string, unknown>, i: number) => {
+                      const cells = columns.map((c) => `${c}=${row[c]}`).join(", ");
+                      return `${i + 1}. ${cells}`;
+                    }
+                  )
+                  .join("\n") || "(no rows)",
+            },
+          ],
+          structuredContent: {
+            question,
+            rows: res.rows,
+            columns,
+            rowCount: res.rowCount,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "answer_business_question",
+          err,
+          "Could not answer the question. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: list_orders
+  // ------------------------------------------------------------------
+  registerAppTool(
+    server,
+    "list_orders",
+    {
+      description:
+        "Browse your company's individual orders, newest first, one row per order with " +
+        "customer, city, status, item count and total. Use it when the user asks to see, list, " +
+        "find or check orders: recent orders, one customer's orders, orders in a date range, or " +
+        "orders that include a product. Optional filters: inclusive date range (from/to as " +
+        "YYYY-MM-DD), customer_id, product_id; uses cursor pagination through nextCursor. " +
+        "Returns one small page, not the whole table, and is capped to stay under chat size " +
+        "limits; if rows were left out, truncated says how many. Read-only and scoped to your " +
+        "company. In clients that support MCP Apps the result opens the interactive orders " +
+        "table; every client still gets the text list.",
+      inputSchema: ListOrdersInput,
+      outputSchema: ListOrdersOutput.extend({
+        cacheScope: z.literal("private"),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true },
+      _meta: { ui: { resourceUri: WIDGET_URIS.ordersTable } },
+    },
+    async ({ from, to, customer_id, product_id, limit, cursor }) => {
+      try {
+        const result = fitOrdersPayload(
+          await tenantDb.forTenant(tenant, (tx) =>
+            listOrders(tx, orgId, {
+              from,
+              to,
+              customer_id,
+              product_id,
+              limit,
+              cursor,
+            })
+          )
+        );
+
+        const truncatedNote =
+          result.truncated && result.truncated > 0
+            ? `\n\n${result.truncated} more rows were left out to keep the response ` +
+              "under the chat's size limit. Narrow the filters or fetch the next page."
+            : "";
+        const text =
+          result.count === 0
+            ? "No orders matched those filters." + truncatedNote
+            : `Orders (${result.count}):\n` +
+              result.orders
+                .map(
+                  (o, i) =>
+                    `${i + 1}. ${o.order_id} Â· ${o.order_date} Â· ${o.status} Â· ` +
+                    `${o.customer_name} (${o.customer_city}) Â· ${o.item_count} items Â· ` +
+                    `${o.total_cents} cents`
+                )
+                .join("\n") +
+              (result.nextCursor
+                ? `\n\nNext page cursor: ${result.nextCursor}`
+                : "\n\nNo more pages.") +
+              truncatedNote;
+
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: { ...result, cacheScope: "private" },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "list_orders",
+          err,
+          "Could not list orders. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: get_sales_summary
+  // ------------------------------------------------------------------
+  registerAppTool(
+    server,
+    "get_sales_summary",
+    {
+      description:
+        "Summarize your company's sales totals grouped by month (last 12 months), product or " +
+        "customer. Use it when the user wants a summary, trend or comparison rather than " +
+        "individual orders: sales by month, best-selling products by revenue, or top customers " +
+        "by spend. Set group_by to match the ask (month for a trend, product for what sells, " +
+        "customer for who spends) and use limit to keep the response small (1-100, default 20). " +
+        "The result is capped to stay under chat size limits; if rows were left out, truncated " +
+        "says how many. Read-only and scoped to your company. In clients that support MCP " +
+        "Apps the result opens the interactive sales chart; every client still gets the text " +
+        "summary.",
+      inputSchema: GetSalesSummaryInput,
+      outputSchema: GetSalesSummaryOutput.extend({
+        cacheScope: z.literal("private"),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true },
+      _meta: { ui: { resourceUri: WIDGET_URIS.salesChart } },
+    },
+    async ({ group_by, limit }) => {
+      try {
+        const result = fitSalesSummaryPayload(
+          await tenantDb.forTenant(tenant, (tx) =>
+            getSalesSummary(tx, orgId, { group_by, limit })
+          )
+        );
+
+        const columns =
+          result.rows.length > 0 ? Object.keys(result.rows[0]!) : [];
+        const rowsText =
+          result.rows.length === 0
+            ? "(no rows)"
+            : result.rows
+                .map(
+                  (row, i) =>
+                    `${i + 1}. ` +
+                    columns.map((c) => `${c}=${String(row[c])}`).join(", ")
+                )
+                .join("\n");
+        const truncatedNote =
+          result.truncated && result.truncated > 0
+            ? `\n\n${result.truncated} more groups were left out to keep the response ` +
+              "under the chat's size limit. Lower the limit or use a narrower summary."
+            : "";
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Sales summary by ${result.group_by} (${result.count} groups):\n\n` +
+                rowsText +
+                truncatedNote,
+            },
+          ],
+          structuredContent: { ...result, cacheScope: "private" },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "get_sales_summary",
+          err,
+          "Could not get the sales summary. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: open_order_form (model-facing; opens the OrderForm widget)
+  // ------------------------------------------------------------------
+  // The model can only *open* the form. It creates nothing: the user fills
+  // in and submits the form, and the OrderForm widget calls create_order
+  // with the user's input.
+  registerAppTool(
+    server,
+    "open_order_form",
+    {
+      description:
+        "Opens the order-entry form so the user can place a new order for an existing customer. " +
+        "Use it when the user wants to enter, place or create an order. It creates nothing " +
+        "itself: the user picks the customer, products and quantities in the form and submits " +
+        "it, and the form then calls create_order. Optional customer_id and product_id only " +
+        "prefill the form. In clients that support MCP Apps the result opens the order form; " +
+        "other clients get the prefill values as text.",
+      inputSchema: OpenOrderFormInput,
+      outputSchema: OpenOrderFormOutput,
+      annotations: { readOnlyHint: true, idempotentHint: true },
+      _meta: { ui: { resourceUri: WIDGET_URIS.orderForm } },
+    },
+    async (args) => {
+      // Re-validate the model's arguments; they are untrusted input.
+      const parsed = OpenOrderFormInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "open_order_form",
+          `Invalid prefill input: ${details}.`
+        );
+      }
+
+      const prefill: { customer_id?: string; product_id?: string } = {};
+      if (parsed.data.customer_id !== undefined) {
+        prefill.customer_id = parsed.data.customer_id;
+      }
+      if (parsed.data.product_id !== undefined) {
+        prefill.product_id = parsed.data.product_id;
+      }
+
+      const hints = [
+        prefill.customer_id ? `customer ${prefill.customer_id}` : null,
+        prefill.product_id ? `product ${prefill.product_id}` : null,
+      ].filter((hint): hint is string => hint !== null);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              "Order form ready. Fill in the customer, products and quantities, then " +
+              "submit the form to create the order." +
+              (hints.length > 0 ? ` Prefilled: ${hints.join(", ")}.` : ""),
+          },
+        ],
+        structuredContent: { prefill, cacheScope: "private" },
+      };
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: create_order (app-only; called by the OrderForm widget)
+  // ------------------------------------------------------------------
+  // Hidden from the model with visibility ["app"], so an order is created
+  // only when the user submits the OrderForm widget. Visibility is not
+  // access control: the server still resolves the company from the verified
+  // token, re-checks membership and role per request, and checks product
+  // ownership inside the tenant transaction on every call.
+  registerAppTool(
+    server,
+    "create_order",
+    {
+      description:
+        "Create one pending order for an existing customer in your company, with one or more " +
+        "product lines (customer_id plus items with product_id and quantity from 1 to 1000; " +
+        "each product_id once). Called only by the OrderForm widget; hidden from the model, so " +
+        "an order is created only when a user submits the form. The server looks up each " +
+        "product's current price and stores it on the line; do not send prices, totals, org_id " +
+        "or an order_id. The order and all lines are written in one transaction, so if any line " +
+        "fails nothing is saved. Returns the created order with its server-assigned order_id, " +
+        "status and line totals.",
+      inputSchema: CreateOrderInput,
+      outputSchema: CreateOrderOutput.extend({
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      // Called only by the OrderForm widget, never by the model.
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("create_order");
+      if (limited) return limited;
+      const parsed = CreateOrderInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "create_order",
+          `Invalid order input: ${details}.`
+        );
+      }
+
+      try {
+        const result = await tenantDb.forTenant(tenant, (tx) =>
+          createOrder(tx, orgId, parsed.data)
+        );
+
+        const lines = result.items
+          .map(
+            (item) =>
+              `${item.quantity} x ${item.product_name} (${item.product_id}) @ ${item.unit_price_cents} cents = ${item.line_total_cents} cents`
+          )
+          .join("; ");
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Created order ${result.order_id} for ${result.customer_name} ` +
+                `(${result.order_date}, status ${result.status}).\n` +
+                `Lines: ${lines}\nTotal: ${result.total_cents} cents.`,
+            },
+          ],
+          structuredContent: { ...result, cacheScope: "private" },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "create_order",
+          err,
+          "Could not create the order. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: bulk_import_orders (admin only; queue producer)
+  // ------------------------------------------------------------------
+  // The tool records the import and its pending rows in Neon, sends one queue
+  // message per batch of 50 rows (each wrapped in the tenant envelope), and
+  // returns at once. The Worker's queue() handler processes the rows later.
+  server.registerTool(
+    "bulk_import_orders",
+    {
+      description:
+        "Start a bulk order import from CSV text (admin only; members receive a " +
+        "403-style error). The CSV must have the exact header " +
+        "order_ref,order_date,customer_id,product_id,quantity. Each data row becomes " +
+        "one pending order with one line item; unit prices always come from the " +
+        "catalog, never from the file. Accepts up to 2,000 data rows and 256 KB per " +
+        "call. Returns an import_id immediately and processes the rows in the " +
+        "background, so check progress with get_import_status instead of waiting.",
+      inputSchema: BulkImportOrdersInput,
+      outputSchema: BulkImportOrdersOutput.extend({
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("bulk_import_orders");
+      if (limited) return limited;
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "bulk_import_orders",
+          "Forbidden: bulk_import_orders requires the admin role."
+        );
+      }
+
+      const parsed = BulkImportOrdersInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "bulk_import_orders",
+          `Invalid import input: ${details}.`
+        );
+      }
+
+      if (!deps.orderImportsQueue) {
+        return toolFailure(
+          orgId,
+          "bulk_import_orders",
+          new Error("ORDER_IMPORTS queue binding is not configured"),
+          "Order imports are not available right now. Please try again later."
+        );
+      }
+
+      try {
+        const result = await bulkImportOrders(
+          tenantDb,
+          tenant,
+          parsed.data.csv,
+          deps.orderImportsQueue
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Started import ${result.import_id}: ${result.total_rows} row` +
+                `${result.total_rows === 1 ? "" : "s"} queued in ${result.message_count} ` +
+                `message${result.message_count === 1 ? "" : "s"}. Check progress, ` +
+                `including failed rows and reasons, with get_import_status and ` +
+                `import_id '${result.import_id}'.`,
+            },
+          ],
+          structuredContent: { ...result, cacheScope: "private" as const },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "bulk_import_orders",
+          err,
+          "Could not start the import. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: get_import_status (own imports only)
+  // ------------------------------------------------------------------
+  // Read-only: any current member can check an import they started, so a
+  // demoted admin can still see why their import was refused. Another user's
+  // or company's import ID returns the same "not found" message.
+  server.registerTool(
+    "get_import_status",
+    {
+      description:
+        "Check a bulk order import you started: rows done, rows failed with row " +
+        "numbers and reasons (summarized if there are many), rows pending, whether " +
+        "the import is finished, and the refusal reason if it was stopped. Read-only; " +
+        "returns your own imports only.",
+      inputSchema: GetImportStatusInput,
+      outputSchema: GetImportStatusOutput.extend({
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const parsed = GetImportStatusInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "get_import_status",
+          `Invalid import status input: ${details}.`
+        );
+      }
+
+      try {
+        const result = await getImportStatus(
+          tenantDb,
+          tenant,
+          parsed.data.import_id
+        );
+        const lines = [
+          `Import ${result.import_id}: ${result.status}: ${result.rows_done} done, ` +
+            `${result.rows_failed} failed, ${result.rows_pending} pending of ` +
+            `${result.total_rows} rows.`,
+        ];
+        if (result.refusal_reason) {
+          lines.push(`Refused: ${result.refusal_reason}`);
+        }
+        if (result.failures.length > 0) {
+          lines.push("Failed rows:");
+          for (const failure of result.failures) {
+            lines.push(
+              `- row ${failure.row_number}` +
+                `${failure.order_ref ? ` (order ${failure.order_ref})` : ""}: ${failure.reason}`
+            );
+          }
+          if (result.failures_omitted > 0) {
+            lines.push(
+              `... and ${result.failures_omitted} more failed row` +
+                `${result.failures_omitted === 1 ? "" : "s"}.`
+            );
+          }
+        }
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: { ...result, cacheScope: "private" as const },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "get_import_status",
+          err,
+          "Could not read the import status. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: add_to_draft (per-user draft in the UserState Durable Object)
+  // ------------------------------------------------------------------
+  // The draft is per signed-in user. Its state lives in that user's UserState
+  // Durable Object, which the /mcp route looks up by tenantObjectName(tenant);
+  // the tool never accepts a company or user ID. A submit_draft claim blocks
+  // edits until it finishes so a write cannot race with the draft contents.
+  server.registerTool(
+    "add_to_draft",
+    {
+      description:
+        "Add to or update the signed-in user's single draft order. Provide a customer_id, " +
+        "one or more items, or both. Adding a product already in the draft merges its " +
+        "quantity, up to 1000 per line; a draft holds at most 50 product lines. Starts " +
+        "a new draft if none exists, and clears the last submitted draft record so " +
+        "submit_draft will submit this new draft. Refuses while a submit_draft call is " +
+        "already writing the draft. Counts toward the per-user write-tool rate limit.",
+      inputSchema: AddToDraftInput,
+      outputSchema: AddToDraftOutput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("add_to_draft");
+      if (limited) return limited;
+      const state = deps.userState;
+      if (!state) return missingUserState("add_to_draft");
+
+      const parsed = AddToDraftInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "add_to_draft",
+          `Invalid draft input: ${details}.`
+        );
+      }
+
+      try {
+        const result = await state.addToDraft(parsed.data);
+        if (!result.ok) {
+          return toolRejection(orgId, "add_to_draft", result.message);
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Saved to ${describeDraft(result.draft)} ` +
+                "Review it with view_draft, change it with add_to_draft, clear it with " +
+                "clear_draft, or submit it with submit_draft.",
+            },
+          ],
+          structuredContent: {
+            draft: toDraftView(result.draft),
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "add_to_draft",
+          err,
+          "Could not update the draft order. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: view_draft (read-only; not rate-limited)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "view_draft",
+    {
+      description:
+        "Read the signed-in user's current draft order: its draft_id, customer, product " +
+        "lines, quantity total and status. Read-only and strongly consistent: it does " +
+        "not count toward the write-tool rate limit. Returns draft: null when no draft " +
+        "is in progress.",
+      inputSchema: EmptyDraftInput,
+      outputSchema: ViewDraftOutput,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const parsed = EmptyDraftInput.safeParse(args ?? {});
+      if (!parsed.success) {
+        return toolRejection(
+          orgId,
+          "view_draft",
+          "view_draft takes no arguments."
+        );
+      }
+      const state = deps.userState;
+      if (!state) return missingUserState("view_draft");
+
+      try {
+        const draft = await state.getDraft();
+        if (!draft) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "No draft order is in progress for this user.",
+              },
+            ],
+            structuredContent: { draft: null, cacheScope: "private" },
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Current ${describeDraft(draft)}`,
+            },
+          ],
+          structuredContent: {
+            draft: toDraftView(draft),
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "view_draft",
+          err,
+          "Could not read the draft order. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: clear_draft (write tool; keeps last submitted record)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "clear_draft",
+    {
+      description:
+        "Clear the signed-in user's current draft order. It does not delete any submitted " +
+        "order, and it keeps the last submitted draft record so an accidental retry of a " +
+        "successful submit_draft still returns that order until a new draft starts. " +
+        "Refuses while a submit_draft call is already writing the draft. Counts toward " +
+        "the per-user write-tool rate limit.",
+      inputSchema: EmptyDraftInput,
+      outputSchema: ClearDraftOutput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("clear_draft");
+      if (limited) return limited;
+      const state = deps.userState;
+      if (!state) return missingUserState("clear_draft");
+      const parsed = EmptyDraftInput.safeParse(args ?? {});
+      if (!parsed.success) {
+        return toolRejection(
+          orgId,
+          "clear_draft",
+          "clear_draft takes no arguments."
+        );
+      }
+
+      try {
+        const result = await state.clearDraft();
+        if (!result.ok) {
+          return toolRejection(orgId, "clear_draft", result.message);
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: result.cleared
+                ? "Cleared the draft order. No order was submitted."
+                : "There was no draft order to clear.",
+            },
+          ],
+          structuredContent: {
+            cleared: result.cleared,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "clear_draft",
+          err,
+          "Could not clear the draft order. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: submit_draft (write tool; idempotent per draft)
+  // ------------------------------------------------------------------
+  // The Durable Object claim makes two submits race safely: one claims the
+  // draft and writes to Neon, while the other gets an in-progress message. The
+  // order stores the draft ID in the same transaction (orders.draft_id), so a
+  // retry after a failed response, a stale claim, or a successful submit still
+  // returns the same order instead of creating a second one.
+  server.registerTool(
+    "submit_draft",
+    {
+      description:
+        "Submit the signed-in user's current draft order as one pending order in the " +
+        "company's database. Validates the draft, copies current server-side prices, " +
+        "creates the order and its lines in one transaction, and clears the draft only " +
+        "after the order is saved. Idempotent for the same draft: a retry returns the " +
+        "already created order, including after the draft was cleared, until the user " +
+        "starts a new draft. Refuses while another submit_draft call is writing the " +
+        "draft; a claim two minutes old is checked against the database first. Counts " +
+        "as one write-tool call.",
+      inputSchema: EmptyDraftInput,
+      outputSchema: SubmitDraftOutput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("submit_draft");
+      if (limited) return limited;
+      const state = deps.userState;
+      if (!state) return missingUserState("submit_draft");
+      const parsed = EmptyDraftInput.safeParse(args ?? {});
+      if (!parsed.success) {
+        return toolRejection(
+          orgId,
+          "submit_draft",
+          "submit_draft takes no arguments."
+        );
+      }
+
+      try {
+        let claim = await state.claimSubmit();
+
+        if (claim.status === "stale_claim") {
+          // A claim at least two minutes old may have died before recording its
+          // result. Check Neon for the draft's order before changing anything:
+          // if the lookup itself fails, leave the draft "submitting" so a later
+          // stale-claim retry can recover it.
+          let existing: OrderByDraft | null;
+          try {
+            existing = await findDraftOrder(claim.draft_id);
+          } catch (lookupErr) {
+            return toolFailure(
+              orgId,
+              "submit_draft",
+              lookupErr,
+              "Could not check whether this draft's order was saved. The draft remains marked submitting; try again later."
+            );
+          }
+          if (existing) {
+            try {
+              await state.completeSubmit(claim.draft_id, existing.order_id);
+            } catch {
+              // A retry will find the same order by draft ID and finish cleanup.
+            }
+            return submitDraftResponse(existing, claim.draft_id, true);
+          }
+          const released = await state.releaseClaim(
+            claim.draft_id,
+            claim.claimed_at
+          );
+          if (!released) {
+            return toolRejection(
+              orgId,
+              "submit_draft",
+              "Another submit_draft call changed this draft. Wait for it to finish, then try again."
+            );
+          }
+          claim = await state.claimSubmit();
+        }
+
+        if (claim.status === "no_draft") {
+          return toolRejection(
+            orgId,
+            "submit_draft",
+            "No draft order to submit. Add a customer and items with add_to_draft first."
+          );
+        }
+        if (claim.status === "in_progress" || claim.status === "stale_claim") {
+          return toolRejection(
+            orgId,
+            "submit_draft",
+            "A submit_draft call is already submitting this draft. Wait for it to finish, then try again."
+          );
+        }
+        if (claim.status === "submitted") {
+          // The draft was already submitted and cleared, but the last
+          // submission is remembered so a retry returns the same order.
+          let existing: OrderByDraft | null;
+          try {
+            existing = await findDraftOrder(claim.draft_id);
+          } catch (err) {
+            return toolFailure(
+              orgId,
+              "submit_draft",
+              err,
+              "Could not load the submitted order for this draft. Please try again."
+            );
+          }
+          if (!existing) {
+            return toolFailure(
+              orgId,
+              "submit_draft",
+              new Error("Last submission has no order row"),
+              "The submitted order for this draft could not be loaded. Please try again."
+            );
+          }
+          return submitDraftResponse(existing, claim.draft_id, true);
+        }
+
+        // claim.status === "claimed": this call holds the draft's submit claim.
+        const draft = claim.draft;
+        if (!draft.customer_id || draft.items.length === 0) {
+          try {
+            await state.releaseClaim(draft.id, draft.claimed_at);
+          } catch (err) {
+            return toolFailure(
+              orgId,
+              "submit_draft",
+              err,
+              "Could not release the draft after validation failed. Please try again."
+            );
+          }
+          return toolRejection(
+            orgId,
+            "submit_draft",
+            "The draft is incomplete: choose a customer and add at least one product line before submitting."
+          );
+        }
+        const customerId = draft.customer_id;
+
+        let created: CreateOrderResult;
+        try {
+          created = await tenantDb.forTenant(tenant, (tx) =>
+            createOrder(
+              tx,
+              orgId,
+              { customer_id: customerId, items: draft.items },
+              { draftId: draft.id }
+            )
+          );
+        } catch (err) {
+          // The failed createOrder may have committed (for example a dropped
+          // response or an error after commit). Check Neon by draft ID before
+          // releasing the claim. If the lookup itself fails, leave the draft
+          // "submitting" for stale recovery.
+          let existing: OrderByDraft | null;
+          try {
+            existing = await findDraftOrder(draft.id);
+          } catch (lookupErr) {
+            return toolFailure(
+              orgId,
+              "submit_draft",
+              lookupErr,
+              "Could not confirm whether this draft's order was saved. The draft remains marked submitting; try again later."
+            );
+          }
+          if (existing) {
+            try {
+              await state.completeSubmit(draft.id, existing.order_id);
+            } catch {
+              // A retry will find the same order by draft ID and finish cleanup.
+            }
+            return submitDraftResponse(existing, draft.id, true);
+          }
+          if (err instanceof DraftOrderExistsError) {
+            // The unique index says an order exists for this draft, but the
+            // lookup did not return it. Leave the claim for stale recovery
+            // instead of risking a second order.
+            return toolFailure(
+              orgId,
+              "submit_draft",
+              err,
+              "Could not load the existing order for this draft. The draft remains marked submitting; try again later."
+            );
+          }
+          try {
+            await state.releaseClaim(draft.id, draft.claimed_at);
+          } catch {
+            // Leave the claim if releasing fails; stale recovery handles it.
+          }
+          return toolFailure(
+            orgId,
+            "submit_draft",
+            err,
+            "Could not submit the draft. Please try again."
+          );
+        }
+
+        try {
+          await state.completeSubmit(draft.id, created.order_id);
+        } catch {
+          // The order is saved; a retry finds it by draft ID and finishes cleanup.
+        }
+        return submitDraftResponse(created, draft.id, false);
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "submit_draft",
+          err,
+          "Could not submit the draft. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: compare_designs
+  // ------------------------------------------------------------------
+  // Flat-sales equivalents of the normalized queries, for side-by-side comparison.
+  const FLAT_SQL: Record<Exclude<BusinessQuestion, "order_detail">, string> = {
+    top_customers_by_spend: `
+      select customer_name as customer, customer_city as city,
+             count(distinct order_id) as order_count,
+             sum(quantity * unit_price_cents) as total_cents
+      from staging.flat_sales
+      where org_id = $1
+        and order_date >= (select max(order_date) from staging.flat_sales where org_id = $1) - interval '12 months'
+      group by customer_name, customer_city
+      order by total_cents desc
+      limit $2 offset $3
+    `,
+    top_products_by_revenue: `
+      select product_name as product, product_sku as sku, product_category as category,
+             sum(quantity * unit_price_cents) as revenue_cents,
+             sum(quantity) as units_sold
+      from staging.flat_sales
+      where org_id = $1
+      group by product_name, product_sku, product_category
+      order by revenue_cents desc
+      limit $2 offset $3
+    `,
+    monthly_sales_trend: `
+      select to_char(date_trunc('month', order_date), 'YYYY-MM') as month,
+             sum(quantity * unit_price_cents) as total_cents,
+             count(distinct order_id) as order_count
+      from staging.flat_sales
+      where org_id = $1
+        and order_date >= (select max(order_date) from staging.flat_sales where org_id = $1) - interval '12 months'
+      group by 1
+      order by 1
+      limit $2 offset $3
+    `,
+    orders_by_status: `
+      select status, count(distinct order_id) as order_count,
+             sum(quantity * unit_price_cents) as total_cents
+      from staging.flat_sales
+      where org_id = $1
+      group by status
+      order by status
+      limit $2 offset $3
+    `,
+    customers_by_city: `
+      select customer_city as city, count(distinct customer_id) as customer_count
+      from staging.flat_sales
+      where org_id = $1
+      group by customer_city
+      order by customer_count desc, city
+      limit $2 offset $3
+    `,
+    products_never_ordered: `
+      -- In flat_sales every row is an order line, so there are no unordered products.
+      select product_id, product_name as name, product_sku as sku, product_category as category, unit_price_cents as price_cents
+      from staging.flat_sales
+      where org_id = $1
+      group by product_id, product_name, product_sku, product_category, unit_price_cents
+      order by product_name
+      limit $2 offset $3
+    `,
+    recent_orders: `
+      select order_id, order_date, status, customer_name as customer_name,
+             sum(quantity * unit_price_cents) as total_cents
+      from staging.flat_sales
+      where org_id = $1
+      group by order_id, order_date, status, customer_name
+      order by order_date desc, order_id desc
+      limit $2 offset $3
+    `,
+    sales_by_category: `
+      select product_category as category,
+             sum(quantity * unit_price_cents) as revenue_cents,
+             sum(quantity) as units_sold
+      from staging.flat_sales
+      where org_id = $1
+      group by product_category
+      order by revenue_cents desc
+      limit $2 offset $3
+    `,
+    customer_order_summary: `
+      select customer_name as customer, customer_city as city,
+             count(distinct order_id) as order_count,
+             sum(quantity * unit_price_cents) as total_cents
+      from staging.flat_sales
+      where org_id = $1
+      group by customer_name, customer_city
+      order by total_cents desc
+      limit $2 offset $3
+    `,
+  };
+
+  server.registerTool(
+    "compare_designs",
+    {
+      description:
+        "Call this to show how flat (denormalized) storage answers a question " +
+        "compared with normalized tables. Runs the same named question on " +
+        "staging.flat_sales and on the normalized tables, then reports any " +
+        "differences (anomalies) between the two. All queries are read-only and " +
+        "scoped to your company.",
+      inputSchema: CompareDesignsInput,
+      outputSchema: z.object({
+        question: z.string(),
+        flatRows: z.number().int(),
+        normalizedRows: z.number().int(),
+        anomaly: z.string().optional(),
+        flatResult: z.string(),
+        normalizedResult: z.string(),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async ({ question }) => {
+      const flatSql = FLAT_SQL[question as keyof typeof FLAT_SQL];
+      if (!flatSql) {
+        return toolRejection(
+          orgId,
+          "compare_designs",
+          `Question '${question}' is not available for compare_designs.`
+        );
+      }
+
+      // Validate the normalized query before opening a transaction.
+      const def = QUESTION_SQL[question as keyof typeof QUESTION_SQL];
+      if (!def || def.usesOrderId) {
+        return toolRejection(
+          orgId,
+          "compare_designs",
+          `compare_designs does not support '${question}' (order-specific question).`
+        );
+      }
+
+      try {
+        const result = await tenantDb.forTenant(tenant, async (tx) => {
+          // Run on staging.flat_sales.
+          const flatRes = await tx.query(flatSql, [orgId, 20, 0]);
+          const flatText = flatRes.rows
+            .map(
+              (r: Record<string, unknown>, i: number) =>
+                `${i + 1}. ` +
+                Object.entries(r)
+                  .map(([k, v]) => `${k}=${v}`)
+                  .join(", ")
+            )
+            .join("\n") || "(no rows)";
+
+          // QUESTION_SQL uses $1 (org_id), $3 (limit), $4 (offset).
+          // FLAT_SQL uses $1, $2, $3 (limit=$2, offset=$3).
+          // Remap $3â†’$2 and $4â†’$3 so we can pass [orgId, 20, 0] sequentially,
+          // matching the same placeholder numbering as FLAT_SQL.
+          const normSql = def.sql.replace(/\$3/g, '$2').replace(/\$4/g, '$3');
+          const normRes = await tx.query(normSql, [orgId, 20, 0]);
+          const normText = normRes.rows
+            .map(
+              (r: Record<string, unknown>, i: number) =>
+                `${i + 1}. ` +
+                Object.entries(r)
+                  .map(([k, v]) => `${k}=${v}`)
+                  .join(", ")
+            )
+            .join("\n") || "(no rows)";
+
+          // Simple anomaly detection: different row counts or different totals.
+          let anomaly: string | undefined;
+          if (flatRes.rowCount !== normRes.rowCount) {
+            anomaly = `Row count differs: flat=${flatRes.rowCount}, normalized=${normRes.rowCount}.`;
+          } else {
+            const flatTotal = flatRes.rows.reduce(
+              (sum: number, r: Record<string, unknown>) =>
+                sum + Number(r.total_cents ?? r.revenue_cents ?? 0),
+              0
+            );
+            const normTotal = normRes.rows.reduce(
+              (sum: number, r: Record<string, unknown>) =>
+                sum + Number(r.total_cents ?? r.revenue_cents ?? 0),
+              0
+            );
+            if (Math.abs(flatTotal - normTotal) > 0.01) {
+              anomaly = `Total differs: flat=${flatTotal}, normalized=${normTotal}. This is an update/insert/delete anomaly in the denormalized table.`;
+            }
+          }
+
+          return { flatRes, normRes, flatText, normText, anomaly };
+        });
+
+        const { flatRes, normRes, flatText, normText, anomaly } = result;
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `compare_designs: ${question}\n\n` +
+                `-- Flat (staging.flat_sales) --\n${flatText}\n\n` +
+                `-- Normalized --\n${normText}\n\n` +
+                (anomaly ? `ANOMALY: ${anomaly}` : "No anomaly detected between the two designs."),
+            },
+          ],
+          structuredContent: {
+            question,
+            flatRows: flatRes.rowCount,
+            normalizedRows: normRes.rowCount,
+            anomaly,
+            flatResult: flatText,
+            normalizedResult: normText,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "compare_designs",
+          err,
+          "Could not compare the designs. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: list_company_members (admin only, D1)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "list_company_members",
+    {
+      description:
+        "List all members of your company with their roles. Admin-only tool: members receive a 403 error. Returns each member's user ID and role.",
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({
+        members: z.array(
+          z.object({
+            userId: z.string(),
+            role: z.string(),
+          })
+        ),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async () => {
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "list_company_members",
+          "Forbidden: list_company_members requires the admin role."
+        );
+      }
+
+      try {
+        const members = await db
+          .prepare("SELECT userId, role FROM member WHERE organizationId = ?")
+          .bind(orgId)
+          .all<{ userId: string; role: string }>();
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Company members (${orgId}):\n\n` +
+                (members.results.length === 0
+                  ? "No members found."
+                  : members.results
+                      .map((m) => `- ${m.userId} (${m.role})`)
+                      .join("\n")),
+            },
+          ],
+          structuredContent: {
+            members: members.results.map((m) => ({
+              userId: m.userId,
+              role: m.role,
+            })),
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "list_company_members",
+          err,
+          "Could not list company members. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: list_my_companies (read-only, D1)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "list_my_companies",
+    {
+      description:
+        "List every company you belong to and your role in each. Use this when the user " +
+        "asks which companies they can work in. This tool does NOT change the company " +
+        "this connection speaks for: to work in another company, the user disconnects " +
+        "and reconnects the server and chooses that company. Read-only and scoped to the " +
+        "signed-in user.",
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({
+        companies: z.array(
+          z.object({
+            company_id: z.string(),
+            name: z.string(),
+            role: z.string(),
+          })
+        ),
+        current_company_id: z.string(),
+        reconnect_required: z.boolean(),
+        message: z.string(),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      try {
+        const companies = await listCompaniesForUser(db, tenant.userId);
+        const message =
+          "No tool can change which company this connection speaks for. " +
+          "To work in another company, disconnect and reconnect this server and choose that company.";
+        const listText =
+          companies.length === 0
+            ? "You are not a member of any company."
+            : companies
+                .map(
+                  (company) =>
+                    `- ${company.name} (${company.organizationId}) â€” ${company.role}` +
+                    (company.organizationId === tenant.orgId ? " â€” current" : "")
+                )
+                .join("\n");
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Your companies:\n\n${listText}\n\n${message}`,
+            },
+          ],
+          structuredContent: {
+            companies: companies.map((company) => ({
+              company_id: company.organizationId,
+              name: company.name,
+              role: company.role,
+            })),
+            current_company_id: tenant.orgId,
+            reconnect_required: companies.length > 1,
+            message,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "list_my_companies",
+          err,
+          "Could not list your companies. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: get_company_settings (read-only, KV cache + Neon)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "get_company_settings",
+    {
+      description:
+        "Get your company's settings: currency, the month its fiscal year starts, and " +
+        "its sales threshold in cents. Settings are read from a company-scoped cache " +
+        "(org:<orgId>:settings) and then the company's database with row-level security. " +
+        "Read-only and scoped to your company.",
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({
+        settings: CompanySettingsSchema,
+        source: z.enum(["kv", "database", "defaults"]),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      if (!deps.settingsKv) {
+        return toolFailure(
+          orgId,
+          "get_company_settings",
+          new Error("SETTINGS_KV binding is not configured"),
+          "Company settings are not available right now. Please try again later."
+        );
+      }
+
+      try {
+        const result = await getCompanySettings(
+          tenant,
+          tenantDb,
+          deps.settingsKv
+        );
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Company settings (${orgId}):\n` +
+                `- Currency: ${result.settings.currency}\n` +
+                `- Fiscal year starts: month ${result.settings.fiscal_year_start_month}\n` +
+                `- Sales threshold: ${result.settings.sales_threshold_cents} cents\n` +
+                `Source: ${result.source}.`,
+            },
+          ],
+          structuredContent: { ...result, cacheScope: "private" },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "get_company_settings",
+          err,
+          "Could not read company settings. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: update_company_settings (admin only, Neon + KV invalidation)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "update_company_settings",
+    {
+      description:
+        "Update your company's settings. Admin-only tool: members receive a 403-style " +
+        "error. Provide at least one of currency (three uppercase letters), " +
+        "fiscal_year_start_month (1-12), or sales_threshold_cents (zero or more). " +
+        "Writes only your company's row with row-level security and clears its cache entry.",
+      inputSchema: UpdateCompanySettingsInput,
+      outputSchema: z.object({
+        updated: z.literal(true),
+        settings: CompanySettingsSchema,
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("update_company_settings");
+      if (limited) return limited;
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "update_company_settings",
+          "Forbidden: update_company_settings requires the admin role."
+        );
+      }
+      if (!deps.settingsKv) {
+        return toolFailure(
+          orgId,
+          "update_company_settings",
+          new Error("SETTINGS_KV binding is not configured"),
+          "Company settings are not available right now. Please try again later."
+        );
+      }
+
+      try {
+        const settings = await updateCompanySettings(
+          tenant,
+          tenantDb,
+          deps.settingsKv,
+          args
+        );
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Updated company settings (${orgId}): currency ${settings.currency}, ` +
+                `fiscal year starts month ${settings.fiscal_year_start_month}, ` +
+                `sales threshold ${settings.sales_threshold_cents} cents. ` +
+                "The company's settings cache entry was cleared.",
+            },
+          ],
+          structuredContent: {
+            updated: true,
+            settings,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "update_company_settings",
+          err,
+          "Could not update company settings. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: get_company_playbook (read-only, Neon)
+  // ------------------------------------------------------------------
+  // Claude and ChatGPT don't always load skills from an MCP server (Claude
+  // gates them by model/plan/connector, and ChatGPT's support is partial).
+  // Keep the playbook readable as a tool too, so those clients can still
+  // answer with the exact values. The company-playbook skill carries the
+  // same data for clients that do load skills.
+  server.registerTool(
+    "get_company_playbook",
+    {
+      description:
+        "Read your company's playbook: the monthly sales target in cents, product " +
+        "terms and sign-off steps. Same values the company-playbook skill carries; " +
+        "use this tool when the user asks for the company's playbook values and the " +
+        "skill isn't loaded. Read-only and scoped to your company.",
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({
+        playbook: CompanyPlaybookSchema,
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      try {
+        const playbook = await getCompanyPlaybook(tenant, tenantDb);
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Company playbook (${orgId}):\n` +
+                `- Monthly sales target: ${playbook.monthly_sales_target_cents} cents\n` +
+                `- Product terms: ${playbook.product_terms}\n` +
+                `- Sign-off steps: ${playbook.sign_off_steps}`,
+            },
+          ],
+          structuredContent: { playbook, cacheScope: "private" },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "get_company_playbook",
+          err,
+          "Could not read the company playbook. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: update_company_playbook (admin only, Neon)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "update_company_playbook",
+    {
+      description:
+        "Update your company's playbook: the monthly sales target in cents, " +
+        "product terms and sign-off steps. Admin-only tool: members receive " +
+        "a 403-style error. Provide at least one field; omitted fields keep " +
+        "their current value. The changes are stored in the company's " +
+        "database and the per-company company-playbook skill is regenerated from them. " +
+        "Read the current values with get_company_playbook.",
+      inputSchema: UpdateCompanyPlaybookInput,
+      outputSchema: z.object({
+        updated: z.literal(true),
+        playbook: CompanyPlaybookSchema,
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("update_company_playbook");
+      if (limited) return limited;
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "update_company_playbook",
+          "Forbidden: update_company_playbook requires the admin role."
+        );
+      }
+
+      const parsed = UpdateCompanyPlaybookInput.safeParse(args);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map(
+            (issue) =>
+              `${issue.path.length > 0 ? issue.path.join(".") : "input"}: ${issue.message}`
+          )
+          .join("; ");
+        return toolRejection(
+          orgId,
+          "update_company_playbook",
+          `Invalid playbook input: ${details}.`
+        );
+      }
+
+      try {
+        const playbook = await updateCompanyPlaybook(
+          tenant,
+          tenantDb,
+          parsed.data
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Updated company playbook (${orgId}): monthly sales target ` +
+                `${playbook.monthly_sales_target_cents} cents, product terms ` +
+                "and sign-off steps saved. The company-playbook skill " +
+                "reflects these values.",
+            },
+          ],
+          structuredContent: {
+            updated: true,
+            playbook,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "update_company_playbook",
+          err,
+          "Could not update the company playbook. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: invite_member (admin only, Better Auth organization adapter)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "invite_member",
+    {
+      description:
+        "Invite a person to your company by email, with the member or admin role. " +
+        "Admin-only tool: members receive a 403-style error. The server sends no email. " +
+        "The response includes an accept link to share with the invitee; they must sign in " +
+        "on this server with a verified account whose email matches the invitation.",
+      inputSchema: InviteMemberInput,
+      outputSchema: z.object({
+        invitation_id: z.string(),
+        email: z.string(),
+        role: z.string(),
+        status: z.string(),
+        expires_at: z.string(),
+        accept_url: z.string(),
+        email_sent: z.literal(false),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("invite_member");
+      if (limited) return limited;
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "invite_member",
+          "Forbidden: invite_member requires the admin role."
+        );
+      }
+      if (!deps.orgAdapter || !deps.baseURL) {
+        return toolFailure(
+          orgId,
+          "invite_member",
+          new Error("Organization adapter or server URL is not configured"),
+          "Invitations are not available right now. Please try again later."
+        );
+      }
+
+      try {
+        const adapter = await deps.orgAdapter();
+        const invitation = await inviteMember(
+          tenant,
+          adapter,
+          args,
+          deps.baseURL
+        );
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Invitation created for ${invitation.email} as ${invitation.role}. ` +
+                `It expires at ${invitation.expiresAt}. ` +
+                "The server sends no email: share this accept link with the invitee.\n" +
+                invitation.acceptUrl,
+            },
+          ],
+          structuredContent: {
+            invitation_id: invitation.invitationId,
+            email: invitation.email,
+            role: invitation.role,
+            status: invitation.status,
+            expires_at: invitation.expiresAt,
+            accept_url: invitation.acceptUrl,
+            email_sent: false,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "invite_member",
+          err,
+          "Could not create the invitation. Please try again."
+        );
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Tool: remove_member (admin only, Better Auth organization adapter)
+  // ------------------------------------------------------------------
+  server.registerTool(
+    "remove_member",
+    {
+      description:
+        "Remove a member from your company by their user ID. Admin-only tool: members " +
+        "receive a 403-style error. Removal is scoped to your company, cannot remove your " +
+        "own membership, and refuses to remove the last admin. The removed member loses " +
+        "access on their next call because membership is re-checked every request.",
+      inputSchema: RemoveMemberInput,
+      outputSchema: z.object({
+        removed: z.literal(true),
+        user_id: z.string(),
+        role: z.string(),
+        cacheScope: z.literal("private"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const limited = await enforceWriteRateLimit("remove_member");
+      if (limited) return limited;
+      if (tenant.role !== "admin") {
+        return toolRejection(
+          orgId,
+          "remove_member",
+          "Forbidden: remove_member requires the admin role."
+        );
+      }
+      if (!deps.orgAdapter) {
+        return toolFailure(
+          orgId,
+          "remove_member",
+          new Error("Organization adapter is not configured"),
+          "Membership changes are not available right now. Please try again later."
+        );
+      }
+
+      try {
+        const adapter = await deps.orgAdapter();
+        const removed = await removeMember(
+          tenant,
+          adapter,
+          db,
+          args.target_user_id
+        );
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Removed user ${removed.userId} (${removed.role}) from ${orgId}. ` +
+                "They lose access on their next call.",
+            },
+          ],
+          structuredContent: {
+            removed: true,
+            user_id: removed.userId,
+            role: removed.role,
+            cacheScope: "private",
+          },
+        };
+      } catch (err) {
+        return toolFailure(
+          orgId,
+          "remove_member",
+          err,
+          "Could not remove the member. Please try again."
+        );
+      }
+    }
+  );
+
+  return server;
+}
+
+// ============================================================================
+// MCP Handler (module level; factory called per request by createMcpHandler)
+// ============================================================================
+
+function buildMcpHandler(
+  tenant: TenantContext,
+  dbSource: TenantDbSource,
+  db: D1Database,
+  deps: McpDeps = {}
+): ReturnType<typeof createAgentMcpHandler> {
+  let mcpHandler: ReturnType<typeof createAgentMcpHandler>;
+  mcpHandler = createAgentMcpHandler(() =>
+    createMcpServer(tenant, dbSource, db, deps)
+  );
+  return mcpHandler;
+}
+
+export { buildMcpHandler, createMcpServer };
+
+// ============================================================================
+// Cloudflare Worker fetch handler
+// ============================================================================
+
+// Simple HTML pages served by the Worker for the OAuth sign-in flow.
+// Design direction: "Warehouse Manifest" â€” light, paper-based, industrial but
+// competent. Single brand color (warehouse blue #1e3a8a) with amber accent.
+// No dark mode, no glassmorphism, no ALL-CAPS labels, no gradient decoration.
+// Typography carries hierarchy through weight and size alone.
+export const SIGN_IN_HTML = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign in Â· Stockroom MCP</title>
+  <style>
+    :root {
+      --paper: #fafaf9;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --brand: #1e3a8a;
+      --brand-hover: #1e40af;
+      --accent: #d97706;
+      --border: #e2e8f0;
+      --input-bg: #ffffff;
+      --error: #dc2626;
+      --error-bg: #fef2f2;
+      --radius: 0.5rem;
+      --shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      min-height: 100vh;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 2rem 1.5rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      margin-bottom: 0.25rem;
+    }
+
+    .brand-mark {
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.375rem;
+      background: var(--brand);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 1rem;
+    }
+
+    .brand-name {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0.75rem 0 0.25rem 0;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.875rem;
+      margin-bottom: 1.5rem;
+    }
+
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 0.875rem;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+    }
+
+    label {
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    input {
+      width: 100%;
+      padding: 0.625rem 0.875rem;
+      font-size: 0.9375rem;
+      color: var(--ink);
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    input:focus {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px rgb(30 58 138 / 0.1);
+    }
+
+    input::placeholder {
+      color: #94a3b8;
+    }
+
+    button[type="submit"] {
+      width: 100%;
+      padding: 0.625rem 1rem;
+      margin-top: 0.25rem;
+      background: var(--brand);
+      color: #fff;
+      border: 1px solid var(--brand);
+      border-radius: var(--radius);
+      font-size: 0.9375rem;
+      font-weight: 500;
+      cursor: pointer;
+      outline: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button[type="submit"]:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+    }
+
+    button[type="submit"]:active {
+      transform: translateY(0.5px);
+    }
+
+    button[type="submit"]:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 1.25rem 0;
+      color: var(--muted);
+      font-size: 0.75rem;
+      font-weight: 500;
+    }
+
+    .divider span {
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    .social-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      width: 100%;
+      padding: 0.625rem 1rem;
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--muted);
+      font-size: 0.875rem;
+      font-weight: 500;
+      cursor: pointer;
+      outline: none;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .social-btn:hover {
+      border-color: var(--muted);
+      color: var(--ink);
+    }
+
+    .social-btn .badge {
+      width: 1rem;
+      height: 1rem;
+      border-radius: 0.25rem;
+      display: inline-block;
+    }
+
+    .links {
+      margin-top: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      align-items: center;
+      text-align: center;
+    }
+
+    .links p {
+      font-size: 0.875rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .links a {
+      color: var(--brand);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .links a:hover {
+      text-decoration: underline;
+    }
+
+    #err {
+      margin-bottom: 1rem;
+      padding: 0.625rem 0.875rem;
+      border-radius: var(--radius);
+      background: var(--error-bg);
+      color: var(--error);
+      font-size: 0.875rem;
+      border: 1px solid #fecaca;
+      display: none;
+    }
+
+    #err.visible { display: block; }
+
+    @media (max-width: 480px) {
+      body { padding: 1rem; }
+      .card { padding: 1.5rem 1rem; }
+    }
+  </style>
+</head>
+<body class="sign-in-body">
+  <div class="card">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <span class="brand-name">Stockroom</span>
+    </div>
+    <h1>Sign in</h1>
+    <p class="subtitle">Connect your MCP client to your company's sales data.</p>
+
+    <form id="form" novalidate>
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" required placeholder="you@company.com" autocomplete="email">
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" required autocomplete="current-password">
+      </div>
+      <button type="submit" id="submit-btn">Sign in</button>
+    </form>
+
+    <div class="divider"><span>Or sign in with your company</span></div>
+
+    <form id="sso-form" novalidate>
+      <div class="field">
+        <label for="sso-email">Work email</label>
+        <input id="sso-email" name="email" type="email" required placeholder="you@company.com" autocomplete="email">
+      </div>
+      <button type="submit" id="sso-btn">Sign in with company SSO</button>
+    </form>
+
+    <div class="links">
+      <p>Don't have an account?</p>
+      <a id="signup-link" href="/sign-up">Create account</a>
+    </div>
+
+    <div id="err">Invalid email or password. Please try again.</div>
+  </div>
+  <script>
+    const oauthQuery = location.search.slice(1);
+    document.getElementById('signup-link').href = '/sign-up' + (oauthQuery ? '?' + oauthQuery : '');
+
+    document.getElementById('form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const fd = new FormData(e.target);
+        const res = await fetch('/api/auth/sign-in/email', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            email: String(fd.get('email') ?? ''),
+            password: String(fd.get('password') ?? ''),
+          }),
+        });
+        if (res.ok) {
+          const redirectUrl = oauthQuery
+            ? '/api/auth/oauth2/authorize?' + oauthQuery
+            : '/select-organization';
+          window.location.href = redirectUrl;
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          const errEl = document.getElementById('err');
+          errEl.textContent = errData.message || errData.error || 'Sign in failed';
+          errEl.classList.add('visible');
+        }
+      } catch (err) {
+        const errEl = document.getElementById('err');
+        errEl.textContent = 'Sign in failed: ' + (err.message || 'Network error');
+        errEl.classList.add('visible');
+      }
+    };
+
+    document.getElementById('sso-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const email = String(new FormData(e.target).get('email') ?? '');
+        const res = await fetch('/api/auth/sign-in/sso', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email,
+            callbackURL: oauthQuery
+              ? '/api/auth/oauth2/authorize?' + oauthQuery
+              : '/select-organization',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.url) {
+          window.location.href = data.url;
+        } else {
+          const errEl = document.getElementById('err');
+          errEl.textContent = data.message || 'No SSO provider is configured for this email domain.';
+          errEl.classList.add('visible');
+        }
+      } catch (err) {
+        const errEl = document.getElementById('err');
+        errEl.textContent = 'SSO sign-in failed: ' + (err.message || 'Network error');
+        errEl.classList.add('visible');
+      }
+    };
+  </script>
+</body></html>`;
+
+export const SIGN_UP_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign up Â· Stockroom MCP</title>
+  <style>
+    :root {
+      --paper: #fafaf9;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --brand: #1e3a8a;
+      --brand-hover: #1e40af;
+      --accent: #d97706;
+      --border: #e2e8f0;
+      --input-bg: #ffffff;
+      --success: #15803d;
+      --success-bg: #f0fdf4;
+      --error: #dc2626;
+      --error-bg: #fef2f2;
+      --radius: 0.5rem;
+      --shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      min-height: 100vh;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 2rem 1.5rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      margin-bottom: 0.25rem;
+    }
+
+    .brand-mark {
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.375rem;
+      background: var(--brand);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 1rem;
+    }
+
+    .brand-name {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0.75rem 0 0.25rem 0;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.875rem;
+      margin-bottom: 1.5rem;
+    }
+
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 0.875rem;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+    }
+
+    label {
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    input {
+      width: 100%;
+      padding: 0.625rem 0.875rem;
+      font-size: 0.9375rem;
+      color: var(--ink);
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    input:focus {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px rgb(30 58 138 / 0.1);
+    }
+
+    input::placeholder {
+      color: #94a3b8;
+    }
+
+    button[type="submit"] {
+      width: 100%;
+      padding: 0.625rem 1rem;
+      margin-top: 0.25rem;
+      background: var(--brand);
+      color: #fff;
+      border: 1px solid var(--brand);
+      border-radius: var(--radius);
+      font-size: 0.9375rem;
+      font-weight: 500;
+      cursor: pointer;
+      outline: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button[type="submit"]:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+    }
+
+    button[type="submit"]:active {
+      transform: translateY(0.5px);
+    }
+
+    button[type="submit"]:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .links {
+      margin-top: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      align-items: center;
+      text-align: center;
+    }
+
+    .links p {
+      font-size: 0.875rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .links a {
+      color: var(--brand);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .links a:hover {
+      text-decoration: underline;
+    }
+
+    .terms {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 0.75rem;
+      text-align: center;
+    }
+
+    .terms a {
+      color: var(--brand);
+      text-decoration: none;
+    }
+
+    .terms a:hover {
+      text-decoration: underline;
+    }
+
+    #err {
+      margin-bottom: 1rem;
+      padding: 0.625rem 0.875rem;
+      border-radius: var(--radius);
+      background: var(--error-bg);
+      color: var(--error);
+      font-size: 0.875rem;
+      border: 1px solid #fecaca;
+      display: none;
+    }
+
+    #err.visible { display: block; }
+
+    #msg {
+      margin-bottom: 1rem;
+      padding: 0.625rem 0.875rem;
+      border-radius: var(--radius);
+      background: var(--success-bg);
+      color: var(--success);
+      font-size: 0.875rem;
+      border: 1px solid #bbf7d0;
+      display: none;
+    }
+
+    #msg.visible { display: block; }
+
+    @media (max-width: 480px) {
+      body { padding: 1rem; }
+      .card { padding: 1.5rem 1rem; }
+    }
+  </style>
+</head>
+<body class="sign-up-body">
+  <div class="card">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <span class="brand-name">Stockroom</span>
+    </div>
+    <h1>Create account</h1>
+    <p class="subtitle">Join Stockroom and connect your MCP client.</p>
+
+    <form id="form" novalidate>
+      <div class="field">
+        <label for="name">Full name</label>
+        <input id="name" name="name" type="text" required placeholder="Jane Doe">
+      </div>
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" required placeholder="jane@example.com">
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" required placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢">
+      </div>
+      <button type="submit" id="submit-btn">Create account</button>
+    </form>
+
+    <div class="terms">
+      By creating an account, you agree to our <a href="/terms" target="_blank">Terms of Service</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.
+    </div>
+
+    <div class="links">
+      <p>Already have an account?</p>
+      <a id="signin-link" href="/sign-in">Sign in</a>
+    </div>
+
+    <div id="err">Sign up failed. Please try again.</div>
+    <div id="msg">Account created. Redirecting to sign inâ€¦</div>
+  </div>
+  <script>
+    const oauthQuery = location.search.slice(1);
+    document.getElementById('signin-link').href = '/sign-in' + (oauthQuery ? '?' + oauthQuery : '');
+
+    document.getElementById('form').onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const res = await fetch('/api/auth/sign-up/email', {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          email: String(fd.get('email') ?? ''),
+          password: String(fd.get('password') ?? ''),
+          name: String(fd.get('name') ?? ''),
+        }),
+      });
+      if (res.ok) {
+        document.getElementById('msg').textContent = 'Account created.';
+        document.getElementById('form').reset();
+        const redirectUrl = oauthQuery ? '/sign-in?' + oauthQuery : '/sign-in';
+        window.location.href = redirectUrl;
+      } else {
+        const err = await res.json().catch(() => ({}));
+        const errEl = document.getElementById('err');
+        errEl.textContent = err.message ?? 'Sign up failed';
+        errEl.classList.add('visible');
+      }
+    };
+  </script>
+</body></html>`;
+
+export const SELECT_ORG_HTML = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Select Organization Â· Stockroom MCP</title>
+  <style>
+    :root {
+      --paper: #fafaf9;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --brand: #1e3a8a;
+      --brand-hover: #1e40af;
+      --border: #e2e8f0;
+      --input-bg: #ffffff;
+      --radius: 0.5rem;
+      --shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      min-height: 100vh;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 2rem 1.5rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      margin-bottom: 1rem;
+    }
+
+    .brand-mark {
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.375rem;
+      background: var(--brand);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 1rem;
+    }
+
+    .brand-name {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0.75rem 0 0.5rem 0;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.875rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .org-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .org-btn {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--ink);
+      font-size: 0.9375rem;
+      text-align: left;
+      cursor: pointer;
+      outline: none;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .org-btn:hover {
+      border-color: var(--brand);
+      background: #f8fafc;
+    }
+
+    .org-btn:active {
+      background: #eff6ff;
+    }
+
+    #err {
+      margin-top: 1rem;
+      padding: 0.625rem 0.875rem;
+      border-radius: var(--radius);
+      background: var(--error-bg);
+      color: var(--error);
+      font-size: 0.875rem;
+      border: 1px solid #fecaca;
+      display: none;
+    }
+
+    #err.visible { display: block; }
+
+    #msg {
+      color: var(--muted);
+      font-size: 0.875rem;
+      margin-bottom: 1rem;
+    }
+
+    @media (max-width: 480px) {
+      body { padding: 1rem; }
+      .card { padding: 1.5rem 1rem; }
+    }
+  </style>
+</head>
+<body class="select-org-body">
+  <div class="card">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <span class="brand-name">Stockroom</span>
+    </div>
+    <h1>Select organization</h1>
+    <p class="subtitle">Choose which company you're acting in.</p>
+    <div id="msg"></div>
+    <div id="orgs" class="org-list"></div>
+    <div id="err">Unexpected error loading organizations.</div>
+    <p style="margin-top:1rem;font-size:0.8125rem;">
+      Company admin? <a href="/link-sso-provider" style="color:var(--brand);">Link an OIDC identity provider</a>
+    </p>
+  </div>
+  <script>
+    const oauthQuery = location.search.slice(1);
+
+    async function load() {
+      const box = document.getElementById('orgs');
+      const msg = document.getElementById('msg');
+      const err = document.getElementById('err');
+      try {
+        const res = await fetch('/api/auth/organization/list', {
+          credentials: 'include',
+        });
+        if (!res.ok) {
+          err.textContent = 'Failed to load organizations (HTTP ' + res.status + ').';
+          err.classList.add('visible');
+          return;
+        }
+        const orgs = await res.json();
+        if (!Array.isArray(orgs) || orgs.length === 0) {
+          msg.textContent = 'No organizations found. Sign in again or contact your administrator.';
+          return;
+        }
+        for (const org of orgs) {
+          const b = document.createElement('button');
+          b.textContent = org.name;
+          b.className = 'org-btn';
+          b.onclick = async () => {
+            const selRes = await fetch('/select-organization', {
+              method: 'POST', credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ organizationId: org.id }),
+            });
+            if (!selRes.ok) {
+              if (selRes.status === 403) {
+                alert('You are not a member of this organization.');
+              } else {
+                alert('Failed to select organization (HTTP ' + selRes.status + ').');
+              }
+              return;
+            }
+            // Resume through the OAuth provider's continuation endpoint. Going
+            // back to /authorize re-runs postLogin.shouldRedirect, which sends
+            // a two-company user straight back to this page. postLogin:true
+            // marks the continuation so the chosen, verified membership is used.
+            if (!oauthQuery) {
+              err.textContent = 'The sign-in request expired. Reconnect from your app.';
+              err.classList.add('visible');
+              return;
+            }
+            try {
+              const contRes = await fetch('/api/auth/oauth2/continue', {
+                method: 'POST', credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ postLogin: true, oauth_query: oauthQuery }),
+              });
+              const contData = await contRes.json().catch(() => ({}));
+              if (!contRes.ok || contData.redirect !== true || !contData.url) {
+                err.textContent = 'Could not continue: ' +
+                  (contData.error_description || 'HTTP ' + contRes.status);
+                err.classList.add('visible');
+                return;
+              }
+              window.location.href = contData.url;
+            } catch (e) {
+              err.textContent = 'Could not continue: ' +
+                (e instanceof Error ? e.message : 'Network error');
+              err.classList.add('visible');
+            }
+          };
+          box.appendChild(b);
+        }
+      } catch (e) {
+        err.textContent = 'Unexpected error: ' + (e instanceof Error ? e.message : String(e));
+        err.classList.add('visible');
+      }
+    }
+    load();
+  </script>
+</body></html>`;
+
+export const CONSENT_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Authorize MCP Client Â· Stockroom MCP</title>
+  <style>
+    :root {
+      --paper: #fafaf9;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --brand: #1e3a8a;
+      --brand-hover: #1e40af;
+      --border: #e2e8f0;
+      --input-bg: #ffffff;
+      --radius: 0.5rem;
+      --shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      min-height: 100vh;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 2rem 1.5rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      margin-bottom: 0.25rem;
+    }
+
+    .brand-mark {
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.375rem;
+      background: var(--brand);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 1rem;
+    }
+
+    .brand-name {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0.75rem 0 0.25rem 0;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.875rem;
+      margin-bottom: 1.5rem;
+    }
+
+    button[type="submit"] {
+      width: 100%;
+      padding: 0.625rem 1rem;
+      background: var(--brand);
+      color: #fff;
+      border: 1px solid var(--brand);
+      border-radius: var(--radius);
+      font-size: 0.9375rem;
+      font-weight: 500;
+      cursor: pointer;
+      outline: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button[type="submit"]:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+    }
+
+    button[type="submit"]:active {
+      transform: translateY(0.5px);
+    }
+
+    button[type="submit"]:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .accept-btn {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      margin-top: 0.25rem;
+      background: var(--brand);
+      color: #fff;
+      border: 1px solid var(--brand);
+      border-radius: var(--radius);
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+      transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+      box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+    }
+
+    .accept-btn:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+      box-shadow: 0 4px 6px -1px rgb(30 58 138 / 0.15);
+    }
+
+    .accept-btn:active {
+      transform: translateY(0.5px);
+      box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+    }
+
+    .accept-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    #err {
+      margin-top: 1rem;
+      padding: 0.625rem 0.875rem;
+      border-radius: var(--radius);
+      background: var(--error-bg);
+      color: var(--error);
+      font-size: 0.875rem;
+      border: 1px solid #fecaca;
+      display: none;
+    }
+
+    #err.visible { display: block; }
+
+    @media (max-width: 480px) {
+      body { padding: 1rem; }
+      .card { padding: 1.5rem 1rem; }
+    }
+  </style>
+</head>
+<body class="consent-body">
+  <div class="card">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <span class="brand-name">Stockroom</span>
+    </div>
+    <h1>Authorize MCP Client</h1>
+    <p class="subtitle">Allow this MCP client to access your account?</p>
+    <button id="accept" class="accept-btn">Accept</button>
+    <div id="err">This sign-in request expired. Please reconnect from your app.</div>
+  </div>
+  <script>
+    const oauthQuery = location.search.slice(1);
+
+    const acceptBtn = document.getElementById('accept');
+    const err = document.getElementById('err');
+
+    if (!oauthQuery) {
+      err.classList.add('visible');
+      acceptBtn.disabled = true;
+      acceptBtn.textContent = 'Expired';
+    }
+
+    acceptBtn.addEventListener('click', async () => {
+      acceptBtn.disabled = true;
+      acceptBtn.textContent = 'Authorizing...';
+
+      try {
+        const res = await fetch('/api/auth/oauth2/consent', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accept: true, oauth_query: oauthQuery }),
+        });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          err.textContent = errData.error_description || 'Authorization failed (HTTP ' + res.status + ').';
+          err.classList.add('visible');
+          acceptBtn.disabled = false;
+          acceptBtn.textContent = 'Accept';
+          return;
+        }
+
+        const data = await res.json();
+
+        if (data.redirect === true && data.url) {
+          window.location.href = data.url;
+          return;
+        }
+
+        const keys = Object.keys(data).map((k) => k + "=" + (typeof data[k] === "string" ? data[k].slice(0, 20) + "â€¦" : data[k])).join(", ");
+        err.textContent = 'Authorization succeeded but no redirect URL was returned. Keys: ' + keys;
+        err.classList.add('visible');
+        acceptBtn.disabled = false;
+        acceptBtn.textContent = 'Accept';
+        return;
+      } catch (e) {
+        err.textContent = 'Unexpected error: ' + (e instanceof Error ? e.message : String(e));
+        err.classList.add('visible');
+        acceptBtn.disabled = false;
+        acceptBtn.textContent = 'Accept';
+      }
+    });
+  </script>
+</body></html>`;
+
+function serveHtml(html: string, status = 200): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "script-src 'unsafe-inline' 'self';",
+      // OAuth pages carry signed query strings and must never be served from
+      // a stale edge copy after a fix is deployed.
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+// D1 stores emailVerified as 0/1 while Better Auth normally returns a boolean.
+// Accept both, plus the string forms a driver might return, and treat anything
+// else as unverified so the invitation page fails closed.
+function invitationUserFromSession(user: {
+  id: string;
+  email: string;
+  emailVerified?: unknown;
+}): InvitationUser {
+  const raw = user.emailVerified;
+  const emailVerified =
+    raw === true ||
+    raw === 1 ||
+    (typeof raw === "string" &&
+      (raw === "1" || raw.toLowerCase() === "true"));
+  return { id: user.id, email: user.email, emailVerified };
+}
+
+async function readInvitationId(request: Request): Promise<string | null> {
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    const body = (await request.json().catch(() => null)) as {
+      invitationId?: unknown;
+      invitation_id?: unknown;
+    } | null;
+    const id = body?.invitationId ?? body?.invitation_id;
+    return typeof id === "string" ? id : null;
+  }
+  const text = await request.text().catch(() => "");
+  const params = new URLSearchParams(text);
+  return params.get("invitationId") ?? params.get("invitation_id");
+}
+
+export default {
+  async fetch(request: Request, workerEnv: Env, ctx: ExecutionContext) {
+    const url = new URL(request.url);
+    // Local dev must advertise localhost in OAuth metadata/resource URLs,
+    // otherwise MCP Inspector follows the deployed URL and auth fails.
+    const requestOrigin = url.origin;
+    const isLocalDev =
+      requestOrigin.startsWith("http://localhost:") ||
+      requestOrigin.startsWith("http://127.0.0.1:");
+    const baseURL = isLocalDev ? requestOrigin : workerEnv.BETTER_AUTH_URL;
+
+    // --- GET /: API root - returns server metadata ---
+    if (url.pathname === "/" && request.method === "GET") {
+      return new Response(
+        JSON.stringify({
+          name: "Stockroom MCP Server",
+          version: "0.1.0",
+          description:
+            "MCP server for Stockroom's sales assistant. Provides read-only sales data tools scoped to your company.",
+          endpoints: {
+            "/mcp": "POST - MCP protocol endpoint (OAuth 2.1 protected)",
+            "/sign-in": "GET - Sign in page",
+            "/sign-up": "GET - Sign up page",
+            "/select-organization": "GET/POST - Select organization",
+            "/accept-invitation": "GET/POST - Accept a company invitation (signed-in page)",
+            "/link-sso-provider": "GET/POST - Link a company's OIDC provider (admin, signed-in page)",
+            "/consent": "GET - OAuth consent page",
+            "/api/auth/*": "Better Auth OAuth endpoints",
+          },
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        },
+      );
+    }
+
+    // --- Auth HTML pages ---
+    if (url.pathname === "/sign-in") return serveHtml(SIGN_IN_HTML);
+    if (url.pathname === "/sign-up") return serveHtml(SIGN_UP_HTML);
+    if (url.pathname === "/select-organization" && request.method === "GET") {
+      return serveHtml(SELECT_ORG_HTML);
+    }
+    if (url.pathname === "/consent") return serveHtml(CONSENT_HTML);
+
+    // --- OAuth resource server metadata discovery ---
+    // RFC 9728: authorization_servers is an array of issuer identifiers. Better
+    // Auth is mounted under /api/auth, and its metadata (and the `iss` on OAuth
+    // responses) uses baseURL + "/api/auth" as the issuer, so point clients
+    // there; otherwise they discover the root metadata with a mismatched issuer.
+    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      const authorizationServer = baseURL + "/api/auth";
+      return new Response(
+        JSON.stringify({
+          resource: baseURL + "/mcp",
+          authorization_servers: [authorizationServer],
+          // Legacy singular field kept for older clients; same issuer.
+          authorization_server: authorizationServer,
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["mcp.read"],
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        },
+      );
+    }
+
+    // --- OAuth authorization server metadata discovery ---
+    // Serves RFC 8414 Authorization Server Metadata. Endpoints point to Better
+    // Auth's mcp() plugin OAuth2 routes (/api/auth/oauth2/*), which handle
+    // authorization, token exchange, and JWKS. DCR is handled by our own
+    // endpoint below so any MCP client (Claude, ChatGPT) can register without
+    // depending on Better Auth's DCR body-parsing behaviour.
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return new Response(
+        JSON.stringify({
+          issuer: baseURL,
+          authorization_endpoint:
+            baseURL + "/api/auth/oauth2/authorize",
+          token_endpoint:
+            baseURL + "/api/auth/oauth2/token",
+          registration_endpoint:
+            baseURL +
+            "/.well-known/oauth-authorization-server/register",
+          scopes_supported: ["mcp.read"],
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        },
+      );
+    }
+
+    // --- Dynamic Client Registration (DCR) endpoint ---
+    // RFC 7591 Dynamic Client Registration. Stores the client in Better Auth's
+    // oauthClient table so the authorization server can validate it during the
+    // OAuth flow. Returns 201 Created.
+    //
+    // NOTE: redirectUris, grantTypes, responseTypes are stored as JSON strings
+    // (JSON.stringify) because D1/SQLite has no native array type. The custom
+    // OAuthD1Adapter in src/oauth-d1-adapter.ts parses them back into Arrays
+    // on read, so Better Auth's .find() calls on redirectUris work correctly.
+    if (
+      url.pathname ===
+        "/.well-known/oauth-authorization-server/register" &&
+      request.method === "POST"
+    ) {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const {
+          redirect_uris,
+          scope,
+          client_name,
+          grant_types,
+          response_types,
+          token_endpoint_auth_method,
+          application_type,
+          jwks,
+          jwks_uri,
+          software_id,
+          software_version,
+          software_statement,
+          contacts,
+          tos_uri,
+          policy_uri,
+          dpop_bound_access_tokens,
+        } = body as any;
+
+        const clientId = "mcp-client-" + crypto.randomUUID();
+        const clientSecret = crypto.randomUUID();
+        const now = new Date().toISOString();
+        const resourceId = baseURL + "/mcp";
+
+        // Insert OAuth client into Better Auth's oauthClient table so the
+        // authorization server can validate it during the OAuth flow.
+        await workerEnv.DB.prepare(
+          `INSERT INTO oauthClient (
+            id, clientId, clientSecret, redirectUris, scopes, grantTypes,
+            responseTypes, tokenEndpointAuthMethod, applicationType,
+            jwks, jwksUri, softwareId, softwareVersion, softwareStatement,
+            contacts, tos, policy, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          clientId,
+          clientSecret,
+          JSON.stringify(redirect_uris || []),
+          JSON.stringify(
+            typeof scope === "string"
+              ? scope.split(/\s+/).filter(Boolean)
+              : Array.isArray(scope)
+                ? scope
+                : ["mcp.read"]
+          ),
+          JSON.stringify(grant_types || ["authorization_code", "refresh_token"]),
+          JSON.stringify(response_types || ["code"]),
+          token_endpoint_auth_method || "none",
+          application_type || "web",
+          jwks ? JSON.stringify(jwks) : null,
+          jwks_uri || null,
+          software_id || null,
+          software_version || null,
+          software_statement || null,
+          contacts ? JSON.stringify(contacts) : null,
+          tos_uri || null,
+          policy_uri || null,
+          now,
+          now
+        ).run();
+
+        // Ensure the MCP resource exists in oauthResource table.
+        const existingResource = await workerEnv.DB.prepare(
+          "SELECT id FROM oauthResource WHERE identifier = ?"
+        ).bind(resourceId).first();
+        if (!existingResource) {
+          await workerEnv.DB.prepare(
+            `INSERT INTO oauthResource (
+              id, identifier, name, createdAt, updatedAt
+            ) VALUES (?, ?, ?, ?, ?)`
+          ).bind(crypto.randomUUID(), resourceId, "Stockroom MCP Resource", now, now).run();
+        }
+
+        // Link the client to the MCP resource.
+        await workerEnv.DB.prepare(
+          `INSERT INTO oauthClientResource (
+            id, clientId, resourceId, createdAt
+          ) VALUES (?, ?, ?, ?)`
+        ).bind(crypto.randomUUID(), clientId, resourceId, now).run();
+
+        return new Response(
+          JSON.stringify({
+            client_id: clientId,
+            client_secret: clientSecret,
+            client_id_issued_at: Math.floor(Date.now() / 1000),
+            client_secret_expires_at: 0,
+            registration_access_token: crypto.randomUUID(),
+            registration_client_uri:
+              baseURL +
+              "/.well-known/oauth-authorization-server/register/" +
+              clientId,
+          }),
+          {
+            status: 201,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          },
+        );
+      } catch {
+        return new Response(
+          JSON.stringify({ error: "invalid_request" }),
+          {
+            status: 400,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          },
+        );
+      }
+    }
+
+    // --- POST /select-organization: server-side org membership validation (D1) ---
+    if (url.pathname === "/select-organization" && request.method === "POST") {
+      const auth = await createAuth(workerEnv, baseURL);
+      const session = await auth.api.getSession({
+        headers: request.headers,
+      });
+      const userId = session?.session?.userId;
+      if (!userId) {
+        return new Response("Not signed in", { status: 401 });
+      }
+      let body: { organizationId?: string };
+      try {
+        body = await request.json();
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+      const requestedOrgId = body.organizationId;
+      if (!requestedOrgId) {
+        return new Response("Missing organizationId", { status: 400 });
+      }
+      const membership = await workerEnv.DB
+        .prepare(
+          "SELECT role FROM member WHERE userId = ? AND organizationId = ?"
+        )
+        .bind(userId, requestedOrgId)
+        .first<{ role: string }>();
+      if (!membership) {
+        return new Response(
+          "Forbidden: you are not a member of this organization.",
+          { status: 403 }
+        );
+      }
+      // The auth config is cast to generic BetterAuthOptions, so TypeScript
+      // cannot infer endpoints added by the organization plugin. The plugin
+      // provides this endpoint at runtime; use a narrow shape for the call.
+      const organizationApi = auth.api as unknown as {
+        setActiveOrganization: (input: {
+          body: { organizationId: string };
+          headers: Headers;
+        }) => Promise<unknown>;
+      };
+      await organizationApi.setActiveOrganization({
+        body: { organizationId: requestedOrgId },
+        headers: request.headers,
+      });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    // --- /accept-invitation: signed-in invitation acceptance page ---
+    // The server sends no email. An invitation is accepted only by a signed-in
+    // user whose verified email matches the invitation, so a forwarded link
+    // cannot be used by anyone else.
+    if (url.pathname === "/accept-invitation") {
+      const auth = await createAuth(workerEnv, baseURL);
+      const session = await auth.api.getSession({
+        headers: request.headers,
+      });
+
+      if (!session?.user) {
+        return serveHtml(
+          renderInvitationMessagePage({
+            title: "Sign in required",
+            heading: "Sign in required",
+            message:
+              "Sign in to this server first, then open the invitation link again.",
+            linkHref: "/sign-in",
+            linkLabel: "Sign in",
+          }),
+          401
+        );
+      }
+
+      const invitationUser = invitationUserFromSession(session.user);
+      const adapter = await resolveOrgAdapter(auth);
+
+      if (request.method === "GET") {
+        const invitationId = url.searchParams.get("id") ?? "";
+        const preview = await previewInvitationForUser(
+          adapter,
+          invitationUser,
+          invitationId
+        );
+
+        if (!preview.ok) {
+          return serveHtml(
+            renderInvitationMessagePage({
+              title: "Invitation",
+              heading: "Invitation not accepted",
+              message: preview.message,
+            }),
+            preview.status
+          );
+        }
+
+        return serveHtml(
+          renderInvitationConfirmPage({
+            invitationId: preview.invitation.id,
+            organizationName: preview.organizationName,
+            role: preview.invitation.role ?? "member",
+            email: preview.invitation.email,
+            signedInEmail: invitationUser.email,
+          })
+        );
+      }
+
+      if (request.method === "POST") {
+        const invitationId = await readInvitationId(request);
+        if (!invitationId) {
+          return serveHtml(
+            renderInvitationMessagePage({
+              title: "Invitation",
+              heading: "Invitation not accepted",
+              message: "Missing invitation ID.",
+            }),
+            400
+          );
+        }
+
+        const outcome = await acceptInvitationForUser(
+          adapter,
+          invitationUser,
+          invitationId
+        );
+
+        if (!outcome.ok) {
+          return serveHtml(
+            renderInvitationMessagePage({
+              title: "Invitation",
+              heading: "Invitation not accepted",
+              message: outcome.message,
+            }),
+            outcome.status
+          );
+        }
+
+        return serveHtml(
+          renderInvitationAcceptedPage({
+            organizationName: outcome.accepted.organizationName,
+            role: outcome.accepted.role,
+          })
+        );
+      }
+
+      return new Response("Method not allowed", {
+        status: 405,
+        headers: { Allow: "GET, POST" },
+      });
+    }
+
+    // --- /link-sso-provider: admin links this company's OIDC provider ---
+    // Better Auth's /sso/register endpoint requires a signed-in browser session,
+    // so this page is the signed-in way to link a provider. The organization
+    // comes from the session and is checked against D1 membership, never from
+    // the form. The plugin also checks admin rights for the organizationId.
+    if (url.pathname === "/link-sso-provider") {
+      const auth = await createAuth(workerEnv, baseURL);
+      const session = await auth.api.getSession({ headers: request.headers });
+      const signedIn = session?.user as
+        | { id: string; email?: string }
+        | undefined;
+
+      if (!session?.user || !signedIn) {
+        return serveHtml(
+          renderLinkSsoMessagePage({
+            title: "Link company SSO",
+            heading: "Sign in required",
+            message: "Sign in as a company admin first, then link the identity provider.",
+            linkHref: "/sign-in",
+            linkLabel: "Sign in",
+          }),
+          401
+        );
+      }
+
+      const activeOrgId = (
+        session.session as { activeOrganizationId?: string | null } | undefined
+      )?.activeOrganizationId;
+      const adminOrg = await findAdminOrganization(
+        workerEnv.DB,
+        signedIn.id,
+        activeOrgId
+      );
+      if (!adminOrg) {
+        return serveHtml(
+          renderLinkSsoMessagePage({
+            title: "Link company SSO",
+            heading: "Admin access required",
+            message:
+              "Only an admin of the current company can link its identity provider. " +
+              "If you admin more than one company, select one first.",
+          }),
+          403
+        );
+      }
+
+      if (request.method === "GET") {
+        return serveHtml(
+          renderLinkSsoForm({
+            organizationName: adminOrg.name,
+            organizationId: adminOrg.organizationId,
+            signedInEmail: String(signedIn.email ?? ""),
+          })
+        );
+      }
+
+      if (request.method === "POST") {
+        const params = new URLSearchParams(
+          await request.text().catch(() => "")
+        );
+        const parsed = LinkSsoProviderInput.safeParse({
+          providerId: params.get("providerId") ?? "",
+          issuer: params.get("issuer") ?? "",
+          domain: params.get("domain") ?? "",
+          clientId: params.get("clientId") ?? "",
+          clientSecret: params.get("clientSecret") ?? "",
+          ...(params.has("scopes") ? { scopes: params.get("scopes") ?? "" } : {}),
+        });
+
+        if (!parsed.success) {
+          return serveHtml(
+            renderLinkSsoMessagePage({
+              title: "Link company SSO",
+              heading: "Provider not linked",
+              message: `Check the provider details: ${
+                parsed.error.issues[0]?.message ?? "invalid input"
+              }`,
+            }),
+            400
+          );
+        }
+
+        try {
+          const result = await linkSsoProvider(
+            auth as unknown as Parameters<typeof linkSsoProvider>[0],
+            request.headers,
+            adminOrg.organizationId,
+            parsed.data,
+            baseURL
+          );
+          return serveHtml(
+            renderLinkSsoSuccessPage({
+              providerId: result.providerId,
+              redirectUri: result.redirectUri,
+              domain: parsed.data.domain,
+            })
+          );
+        } catch {
+          // Never echo provider credentials or raw plugin errors back to the page.
+          return serveHtml(
+            renderLinkSsoMessagePage({
+              title: "Link company SSO",
+              heading: "Provider not linked",
+              message:
+                "The identity provider could not be linked. Check the issuer, " +
+                "client credentials and redirect URI, then try again.",
+            }),
+            400
+          );
+        }
+      }
+
+      return new Response("Method not allowed", {
+        status: 405,
+        headers: { Allow: "GET, POST" },
+      });
+    }
+
+    // --- /mcp: protected by OAuth (requireMcpAuth) ---
+    if (url.pathname === "/mcp") {
+      const auth = await createAuth(workerEnv, baseURL);
+
+      // Each request gets one pg.Client from the Hyperdrive binding the
+      // tenant router chose for the verified company. Shared-tier companies
+      // use HYPERDRIVE; enterprise companies use their own binding and Neon
+      // database. No pool or client is kept in module scope.
+      //
+      // Ensure the MCP resource exists in oauthResource table so clients
+      // registered via DCR can be linked to it and obtain access tokens for
+      // the MCP resource. Better Auth's oauthProvider handles DCR natively
+      // (we removed the custom endpoint above), but the resource row must
+      // exist in the database for client-resource linking to work.
+      const resourceId = baseURL + "/mcp";
+      const existingResource = await workerEnv.DB.prepare(
+        "SELECT id FROM oauthResource WHERE identifier = ?"
+      ).bind(resourceId).first();
+      if (!existingResource) {
+        const now = new Date().toISOString();
+        await workerEnv.DB.prepare(
+          `INSERT INTO oauthResource (
+            id, identifier, name, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, ?)`
+        ).bind(crypto.randomUUID(), resourceId, "Stockroom MCP Resource", now, now).run();
+      }
+
+      const protectedHandler = requireMcpAuth(
+        auth,
+        async (req: Request, claims: JWTPayload) => {
+          const result = await resolveTenantContext(claims, workerEnv.DB);
+
+          if (!result.ok) {
+            const isJson = result.body.startsWith("{");
+            return new Response(result.body, {
+              status: result.status,
+              headers: isJson
+                ? { "Content-Type": "application/json" }
+                : { "Content-Type": "text/plain" },
+            });
+          }
+
+          // The tenant router picks the shared or dedicated Hyperdrive
+          // binding from the resolved tenant context. Tools stay tier-unaware.
+          const { client } = await createTenantDbClient(
+            result.context,
+            workerEnv
+          );
+          const tenantDb = createTenantDbFromClient(client);
+          const mcpHandler = buildMcpHandler(
+            result.context,
+            tenantDb,
+            workerEnv.DB,
+            {
+              settingsKv: workerEnv.SETTINGS_KV,
+              orgAdapter: () => resolveOrgAdapter(auth),
+              baseURL,
+              embedding: {
+                AI: workerEnv.AI,
+                EMBEDDER: workerEnv.EMBEDDER,
+              },
+              // One UserState Durable Object per company and user, named from
+              // the verified token's tenant context (never from tool input).
+              userState: ctx.exports.UserState.getByName(
+                tenantObjectName(result.context)
+              ),
+              // Producer binding for bulk_import_orders. The queue consumer
+              // runs in this same Worker's queue() handler below.
+              orderImportsQueue: workerEnv.ORDER_IMPORTS,
+            }
+          );
+
+          try {
+            const response = await mcpHandler(req, workerEnv, ctx);
+            const closeClient = () =>
+              client.end().catch(() => {
+                console.error(
+                  JSON.stringify({
+                    event: "pg_client_close_error",
+                    time: new Date().toISOString(),
+                  })
+                );
+              });
+            // Close the client only after the response body is done: a
+            // streaming response can still be running the tool call.
+            return await closeClientWithResponse(response, closeClient);
+          } catch (err) {
+            await client.end().catch(() => {});
+            throw err;
+          }
+        },
+        {
+          resource: baseURL + "/mcp",
+        }
+      );
+      try {
+        return await protectedHandler(request);
+      } catch {
+        // Never return or log the raw error: it can contain SQL, rows or
+        // connection details. Keep the log to a safe event and return a
+        // generic retryable JSON-RPC error.
+        console.error(
+          JSON.stringify({
+            event: "mcp_request_error",
+            time: new Date().toISOString(),
+          })
+        );
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32603,
+              message: "Internal server error. Please try again.",
+            },
+            id: null,
+          }),
+          {
+            status: 500,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          }
+        );
+      }
+    }
+
+    // --- Auth routes: Better Auth owns OAuth discovery, /oauth2/*, etc. ---
+    const auth = await createAuth(workerEnv, baseURL);
+    return auth.fetch(request);
+  },
+
+  // Queue consumer for bulk order imports. The same Worker consumes both the
+  // order-imports queue and its dead-letter queue; the handler tells them
+  // apart with batch.queue. Each message is re-checked against D1, written
+  // through the tenant router inside forTenant, and acked or retried on its
+  // own so one failing message never forces the rest of the batch to repeat.
+  async queue(batch: MessageBatch<unknown>, workerEnv: Env) {
+    await handleImportQueueBatch(batch, workerEnv);
+  },
+} satisfies ExportedHandler<Env>;
