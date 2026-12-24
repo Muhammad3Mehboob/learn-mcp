@@ -1,0 +1,87 @@
+{
+  "description": "Policy retrieval question set for step 13. Six questions per company: five that the company's sales policies answer (expected document and 1-based physical line) and one off-topic question that must abstain. minimums.real is the baseline for the real bge-m3 model and minimums.test is the baseline for the deterministic test embedder used by CI (`npm run eval:retrieval:ci` against the test branch).",
+  "minimums": {
+    "real": {
+      "foundInTop3Percent": 100,
+      "abstentionPercent": 100
+    },
+    "test": {
+      "foundInTop3Percent": 100,
+      "abstentionPercent": 100
+    }
+  },
+  "questions": [
+    {
+      "id": "shared-1",
+      "company": "shared",
+      "question": "Can a sales rep offer a customer 10% off without approval?",
+      "expected": { "documentId": "discounts", "line": 2 }
+    },
+    {
+      "id": "shared-2",
+      "company": "shared",
+      "question": "Who must approve a 20% discount?",
+      "expected": { "documentId": "discounts", "line": 3 }
+    },
+    {
+      "id": "shared-3",
+      "company": "shared",
+      "question": "Can clearance items be discounted further?",
+      "expected": { "documentId": "discounts", "line": 4 }
+    },
+    {
+      "id": "shared-4",
+      "company": "shared",
+      "question": "Can customers return unopened items after 30 days?",
+      "expected": { "documentId": "returns", "line": 2 }
+    },
+    {
+      "id": "shared-5",
+      "company": "shared",
+      "question": "Can a customer return an opened item if it is defective?",
+      "expected": { "documentId": "returns", "line": 3 }
+    },
+    {
+      "id": "shared-6",
+      "company": "shared",
+      "question": "How do I keep vaccines cold during shipping?",
+      "expected": "abstain"
+    },
+    {
+      "id": "enterprise-1",
+      "company": "enterprise",
+      "question": "Can a sales rep offer a customer 10% off without approval?",
+      "expected": { "documentId": "discounts", "line": 2 }
+    },
+    {
+      "id": "enterprise-2",
+      "company": "enterprise",
+      "question": "What happens if a customer asks for a 15% discount?",
+      "expected": { "documentId": "discounts", "line": 3 }
+    },
+    {
+      "id": "enterprise-3",
+      "company": "enterprise",
+      "question": "Can promotional bundles be combined with another discount?",
+      "expected": { "documentId": "discounts", "line": 4 }
+    },
+    {
+      "id": "enterprise-4",
+      "company": "enterprise",
+      "question": "What is the return window for unopened items?",
+      "expected": { "documentId": "returns", "line": 2 }
+    },
+    {
+      "id": "enterprise-5",
+      "company": "enterprise",
+      "question": "Can a special-order item be returned?",
+      "expected": { "documentId": "returns", "line": 4 }
+    },
+    {
+      "id": "enterprise-6",
+      "company": "enterprise",
+      "question": "What is the capital of France?",
+      "expected": "abstain"
+    }
+  ]
+}
