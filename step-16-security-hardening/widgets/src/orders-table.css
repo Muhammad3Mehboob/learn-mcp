@@ -1,0 +1,116 @@
+/*
+ * OrdersTable widget styles.
+ * Shared tokens, reset, status badge and sr-only live in base.css.
+ */
+
+.orders {
+  min-width: 0;
+  padding: calc(12px + var(--safe-top)) calc(14px + var(--safe-right))
+    calc(12px + var(--safe-bottom)) calc(14px + var(--safe-left));
+}
+
+.orders__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.orders__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.orders__count {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.orders__scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  border: var(--border-width-regular) solid var(--color-border-primary);
+  border-radius: var(--border-radius-sm);
+}
+
+.orders__scroll:focus-visible {
+  outline: 2px solid var(--color-ring-primary);
+  outline-offset: 2px;
+}
+
+.orders__table {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.orders__table th {
+  padding: 7px 10px;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+  background: var(--color-background-secondary);
+  border-bottom: var(--border-width-regular) solid var(--color-border-primary);
+}
+
+.orders__table td {
+  padding: 8px 10px;
+  vertical-align: top;
+  border-bottom: var(--border-width-regular) solid var(--color-border-secondary);
+}
+
+.orders__table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.orders__table .orders__num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.orders__id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.orders__date {
+  white-space: nowrap;
+}
+
+.orders__customer {
+  display: block;
+  font-weight: 500;
+}
+
+.orders__sub {
+  display: block;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.orders__note {
+  margin: 8px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.orders__state {
+  margin: 12px 0;
+  color: var(--color-text-secondary);
+}
+
+.orders__state--error {
+  color: var(--color-text-danger);
+}

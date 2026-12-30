@@ -1,0 +1,181 @@
+/*
+ * OrderForm widget styles.
+ * Shared tokens, reset, buttons, inputs and status styles live in base.css.
+ */
+
+.order-form {
+  min-width: 0;
+  padding: calc(12px + var(--safe-top)) calc(14px + var(--safe-right))
+    calc(12px + var(--safe-bottom)) calc(14px + var(--safe-left));
+}
+
+.order-form__header {
+  margin-bottom: 10px;
+}
+
+.order-form__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.order-form__subtitle {
+  margin: 2px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.order-form__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.order-form__lines {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.order-form__lines legend {
+  margin-bottom: 2px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.order-form__line {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.field--grow {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.field--qty {
+  flex: 0 0 92px;
+}
+
+.order-form__line .btn--ghost {
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+.order-form__add {
+  align-self: flex-start;
+}
+
+.order-form__error {
+  margin: 0;
+  padding: 8px 10px;
+  border: var(--border-width-regular) solid var(--color-text-danger);
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-danger);
+  font-size: 12px;
+}
+
+.order-form__actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.order-form__success {
+  margin: 0 0 10px;
+  color: var(--color-text-success);
+  font-weight: 500;
+}
+
+.order-form__summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 16px;
+  margin: 0 0 12px;
+}
+
+.order-form__summary dt {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.order-form__summary dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.order-lines {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+
+.order-lines caption {
+  text-align: left;
+  padding-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.order-lines th {
+  padding: 6px 8px;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  border-bottom: var(--border-width-regular) solid var(--color-border-primary);
+}
+
+.order-lines td {
+  padding: 7px 8px;
+  vertical-align: top;
+  border-bottom: var(--border-width-regular) solid var(--color-border-secondary);
+}
+
+.order-lines tbody tr:last-child td {
+  border-bottom: var(--border-width-regular) solid var(--color-border-primary);
+}
+
+.order-lines .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.order-lines tfoot td {
+  padding-top: 9px;
+  font-weight: 600;
+}
+
+.order-lines__name {
+  display: block;
+  font-weight: 500;
+}
+
+.order-lines__id {
+  display: block;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
