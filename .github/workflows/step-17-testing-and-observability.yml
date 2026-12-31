@@ -1,0 +1,69 @@
+﻿name: Step 17 testing and observability
+
+# Runs typecheck, unit/integration tests, and the architecture boundary check.
+# DB-backed tests must NOT be skipped in CI (secrets required).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: step-17-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-architecture:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: step-17-testing-and-observability
+    env:
+      TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+      TEST_CONNECTOR_DATABASE_URL: ${{ secrets.TEST_CONNECTOR_DATABASE_URL }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: step-17-testing-and-observability/package-lock.json
+
+      - name: Require DB test secrets
+        run: |
+          if [ -z "${TEST_DATABASE_URL}" ] || [ -z "${TEST_CONNECTOR_DATABASE_URL}" ]; then
+            echo "FAIL: TEST_DATABASE_URL and TEST_CONNECTOR_DATABASE_URL secrets are required (DB-backed tests must not be skipped)."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run tests (fail if any skipped)
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee /tmp/step17-vitest.txt
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          # Fail if DB-backed (or any) tests were skipped.
+          skipped=$(grep -Eo '[0-9]+ skipped' /tmp/step17-vitest.txt | tail -1 | grep -Eo '^[0-9]+' || true)
+          if [ -n "${skipped}" ] && [ "${skipped}" -gt 0 ]; then
+            echo "FAIL: ${skipped} skipped test(s). DB-backed tests must not be skipped in CI."
+            exit 1
+          fi
+          echo "OK: no skipped tests."
+
+      - name: Architecture boundary check
+        run: bash scripts/check-architecture.sh
