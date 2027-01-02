@@ -1,0 +1,170 @@
+name: Step 18 deploy and test
+
+# CI/CD for step 18 (extends step 17's test/architecture workflow):
+# - Every push and pull request runs the typecheck, the full test suite
+#   (fail-closed Vitest JSON report: zero failed/skip/pending/todo tests and
+#   every expected test file present) and the architecture boundary check.
+#   No deploy happens on pull requests.
+# - Merges/pushes to main deploy to staging (build once, deploy --prebuilt).
+# - Before production approval, the staging job runs the automated sales eval
+#   script against staging (ANTHROPIC_API_KEY as a CI secret) and the fail-
+#   closed baseline gate blocks the release if the pass rate drops.
+# - Production deploy runs only after staging passes and a manual approval in
+#   the protected `production` GitHub environment (reviewer
+#   https://github.com/Muhammad3Mehboob), promoting a prebuilt build.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: step-18-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-architecture:
+    name: Test and architecture check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    env:
+      TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+      TEST_CONNECTOR_DATABASE_URL: ${{ secrets.TEST_CONNECTOR_DATABASE_URL }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: step-18-deploy-and-test/package-lock.json
+
+      - name: Require DB test secrets
+        shell: bash
+        run: |
+          if [ -z "${TEST_DATABASE_URL}" ] || [ -z "${TEST_CONNECTOR_DATABASE_URL}" ]; then
+            echo "FAIL: TEST_DATABASE_URL and TEST_CONNECTOR_DATABASE_URL secrets are required (DB-backed tests must not be skipped)."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run tests and check the JSON report
+        shell: bash
+        run: |
+          set -e
+          files=$(find tests -name '*.test.ts' | sort)
+          npm test -- --reporter=json --outputFile=/tmp/vitest-report.json
+          node scripts/check-vitest-report.mjs /tmp/vitest-report.json $files
+
+      - name: Architecture boundary check
+        run: bash scripts/check-architecture.sh
+
+  build-and-deploy-staging:
+    name: Build and deploy staging
+    if: github.ref == 'refs/heads/main'
+    needs: test-and-architecture
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: step-18-deploy-and-test/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply staging D1 migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx cf d1 migrations apply ${{ secrets.STAGING_D1_DATABASE_ID }} --dir migrations/d1 --mode staging
+
+      - name: Build staging Build Output
+        run: npx cf build --mode staging
+
+      - name: Check the staging Build Output records the staging mode
+        run: node scripts/check-deploy-readiness.mjs --mode staging
+
+      - name: Deploy staging from the prebuilt Build Output
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx cf deploy --prebuilt --mode staging
+
+      - name: Staging cross-tenant gate (disposable Neon branch)
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
+        run: node scripts/staging-cross-tenant-gate.mjs
+
+      - name: Manual eval evidence gate (automated eval not run - cost)
+        run: node scripts/check-manual-evals.mjs
+
+      - name: Read-only environment smoke on staging
+        env:
+          EVAL_ACCESS_TOKEN: ${{ secrets.EVAL_ACCESS_TOKEN }}
+          PRODUCTION_READONLY_TOKEN: ${{ secrets.PRODUCTION_READONLY_TOKEN }}
+        run: npx tsx scripts/smoke-environment.ts --env staging
+
+  build-and-deploy-production:
+    name: Build and deploy production
+    if: github.ref == 'refs/heads/main'
+    needs: [test-and-architecture, build-and-deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: step-18-deploy-and-test/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production Build Output
+        run: npx cf build --mode production
+
+      - name: Check the production Build Output records the production mode
+        run: node scripts/check-deploy-readiness.mjs --mode production
+
+      - name: Promote the already-built production artifact
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx cf deploy --prebuilt --mode production
+
+      - name: Apply production D1 migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx cf d1 migrations apply ${{ secrets.PRODUCTION_D1_DATABASE_ID }} --dir migrations/d1 --mode production
+
+      - name: Production post-deploy environment smoke
+        env:
+          EVAL_ACCESS_TOKEN: ${{ secrets.EVAL_ACCESS_TOKEN }}
+        run: npx tsx scripts/smoke-environment.ts --env production

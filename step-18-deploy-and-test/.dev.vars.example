@@ -1,0 +1,27 @@
+# Cloudflare Workers local development variables for `cf dev --mode dev`.
+# Copy to .dev.vars and fill in local-dev-only values. Never commit .dev.vars.
+# Do not put staging or production secrets in this file.
+
+# Local Better Auth origin for `cf dev`; keep it on localhost.
+BETTER_AUTH_URL=http://localhost:5173
+BETTER_AUTH_SECRET=replace-with-a-local-dev-better-auth-secret
+CONFIRMATION_HMAC_KEY=replace-with-local-dev-32-or-more-random-bytes
+
+# Shared database on the dev Neon branch (non-production project). Use the
+# direct (non-pooled) learn_mcp_connector URL. The password is the one set on
+# the dev branch's connector role. `scripts/set-dev-hyperdrive-env.mjs --env dev`
+# reads this value and writes the two local Hyperdrive connection strings to
+# git-ignored .env; it never prints the password.
+CONNECTOR_DATABASE_URL=postgresql://learn_mcp_connector:password@ep-example.c-9.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Optional legacy shortcut: the dev shared owner URL may live here instead of
+# in .env.dev.tenants, but its host must still match DEV_NEON_HOST in .env.hosts.
+# Prefer .env.dev.tenants (with HYPERDRIVE and HYPERDRIVE_ENTERPRISE owner URLs).
+# DATABASE_URL=postgresql://neondb_owner:password@ep-example.c-9.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Other files hold different values and stay git-ignored:
+# - .dev.vars.test: TEST_DATABASE_URL and TEST_CONNECTOR_DATABASE_URL (test branch)
+# - .env: local Hyperdrive connection strings and Workers AI token (see .env.example)
+# - .env.hosts: one direct Neon hostname pin per mode
+# - .env.<mode>.tenants: owner URLs for operator scripts
+# - .env.<mode>.connector: generated connector URLs for Hyperdrive setup

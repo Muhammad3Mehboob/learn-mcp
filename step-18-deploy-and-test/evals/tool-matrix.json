@@ -1,0 +1,184 @@
+{
+  "tools": [
+    {
+      "name": "describe_schema",
+      "unit": "yes (tests/data-matrix.test.ts, tests/scope-taxonomy.test.ts)",
+      "integration": "yes (MCP integration: tools/list and tools/call via SELF in tests/integration/mcp-auth.test.ts)",
+      "eval": "yes"
+    },
+    {
+      "name": "search_sales_policy",
+      "unit": "yes (tests/retrieval.test.ts)",
+      "integration": "none (no MCP-over-HTTP integration test yet; DB-backed tool integration is covered by buildMcpHandler fixtures)",
+      "eval": "yes"
+    },
+    {
+      "name": "find_products",
+      "unit": "yes (tests/retrieval.test.ts)",
+      "integration": "none (no MCP-over-HTTP integration test yet; DB-backed tool integration is covered by buildMcpHandler fixtures)",
+      "eval": "yes"
+    },
+    {
+      "name": "add_policy_document",
+      "unit": "yes (tests/policy-documents.test.ts, tests/retrieval.test.ts)",
+      "integration": "none (admin write tool; no MCP-over-HTTP integration test yet)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "answer_business_question",
+      "unit": "yes (tests/sales.test.ts, tests/data-matrix.test.ts)",
+      "integration": "none (DB-backed; covered by connector-pool integration tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "list_orders",
+      "unit": "yes (tests/production-tools.test.ts, tests/data-matrix.test.ts)",
+      "integration": "none (DB-backed; covered by connector-pool integration tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "get_sales_summary",
+      "unit": "yes (tests/production-tools.test.ts, tests/data-matrix.test.ts)",
+      "integration": "none (DB-backed; covered by connector-pool integration tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "open_order_form",
+      "unit": "yes (tests/scope-taxonomy.test.ts, tests/widgets.test.ts)",
+      "integration": "none (no MCP-over-HTTP integration test yet; widget metadata checked in MCP integration test)",
+      "eval": "yes"
+    },
+    {
+      "name": "create_order",
+      "unit": "yes (tests/create-order.test.ts, tests/data-matrix.test.ts)",
+      "integration": "none (write tool; covered by DB integration tests, not MCP-over-HTTP)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "bulk_import_orders",
+      "unit": "yes (tests/imports.test.ts)",
+      "integration": "none (admin write tool; covered by queue/DB integration tests)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "get_import_status",
+      "unit": "yes (tests/imports.test.ts)",
+      "integration": "none (DB-backed; covered by imports integration tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "start_sales_report",
+      "unit": "yes (tests/reports.test.ts)",
+      "integration": "none (write tool; covered by DB/workflow integration tests)",
+      "eval": "yes (choice-only; tool is never executed)"
+    },
+    {
+      "name": "get_report_status",
+      "unit": "yes (tests/reports.test.ts, tests/tasks.test.ts)",
+      "integration": "none (DB-backed; covered by reports/tasks integration tests)",
+      "eval": "yes"
+    },
+    {
+      "name": "approve_report",
+      "unit": "yes (tests/reports.test.ts)",
+      "integration": "none (admin write tool; covered by reports integration tests)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "generate_sales_report",
+      "unit": "yes (tests/reports.test.ts, tests/tasks.test.ts)",
+      "integration": "none (write tool; covered by reports/tasks integration tests)",
+      "eval": "yes (choice-only; tool is never executed)"
+    },
+    {
+      "name": "add_to_draft",
+      "unit": "yes (tests/user-state.test.ts)",
+      "integration": "none (write tool; covered by user-state tests, not MCP-over-HTTP)",
+      "eval": "yes (choice-only; tool is never executed)"
+    },
+    {
+      "name": "view_draft",
+      "unit": "yes (tests/user-state.test.ts)",
+      "integration": "none (covered by user-state tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "clear_draft",
+      "unit": "yes (tests/user-state.test.ts)",
+      "integration": "none (write tool; covered by user-state tests, not MCP-over-HTTP)",
+      "eval": "yes (choice-only; tool is never executed)"
+    },
+    {
+      "name": "submit_draft",
+      "unit": "yes (tests/user-state.test.ts)",
+      "integration": "none (write tool; covered by user-state tests, not MCP-over-HTTP)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "list_recent_events",
+      "unit": "yes (tests/event-outbox-db.test.ts, tests/events.test.ts)",
+      "integration": "none (DB-backed; covered by event-outbox-db integration tests)",
+      "eval": "yes"
+    },
+    {
+      "name": "subscribe_company_event",
+      "unit": "yes (tests/event-security.test.ts, tests/event-outbox.test.ts)",
+      "integration": "none (admin write tool; covered by event-security/outbox tests)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "compare_designs",
+      "unit": "yes (tests/sales.test.ts, tests/data-matrix.test.ts)",
+      "integration": "none (DB-backed; covered by sales integration tests)",
+      "eval": "yes"
+    },
+    {
+      "name": "list_my_companies",
+      "unit": "yes (tests/organization.test.ts, tests/accept-invitation-route.test.ts)",
+      "integration": "none (covered by organization tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "list_company_members",
+      "unit": "yes (tests/organization.test.ts, tests/data-matrix.test.ts)",
+      "integration": "none (covered by organization/data-matrix tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "invite_member",
+      "unit": "yes (tests/organization.test.ts)",
+      "integration": "none (admin write tool; covered by organization tests)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "remove_member",
+      "unit": "yes (tests/organization.test.ts)",
+      "integration": "none (admin write tool; covered by organization tests)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    },
+    {
+      "name": "get_company_settings",
+      "unit": "yes (tests/settings.test.ts)",
+      "integration": "none (covered by settings tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "update_company_settings",
+      "unit": "yes (tests/settings.test.ts)",
+      "integration": "none (admin write tool; covered by settings tests)",
+      "eval": "yes (choice-only; tool is never executed)"
+    },
+    {
+      "name": "get_company_playbook",
+      "unit": "yes (tests/skills.test.ts, tests/safety.test.ts)",
+      "integration": "none (covered by skills/safety tests, not MCP-over-HTTP)",
+      "eval": "yes"
+    },
+    {
+      "name": "update_company_playbook",
+      "unit": "yes (tests/skills.test.ts, tests/safety.test.ts)",
+      "integration": "none (admin write tool; covered by skills/safety tests)",
+      "eval": "none (write/admin tool; the choice-only eval never executes tools)"
+    }
+  ]
+}
